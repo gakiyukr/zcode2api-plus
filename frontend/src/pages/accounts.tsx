@@ -6,8 +6,11 @@ import {
   Download,
   Gift,
   Loader2,
+  Network,
   Pencil,
   Plus,
+  Power,
+  PowerOff,
   RefreshCw,
   RotateCcw,
   Trash2,
@@ -15,7 +18,7 @@ import {
   Users,
   XCircle,
 } from 'lucide-react'
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
 import { useConfirm } from '@/components/confirm'
@@ -78,6 +81,17 @@ export function AccountsPage() {
   const [showArchived, setShowArchived] = useState(false)
   const [refreshing, setRefreshing] = useState<Set<string>>(new Set())
 
+  /* 批量操作 */
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
+  const [batchProxyOpen, setBatchProxyOpen] = useState(false)
+  const [batchProxy, setBatchProxy] = useState(PROXY_DIRECT)
+  const [batchBusy, setBatchBusy] = useState(false)
+
+  /* 切換篩選或歸檔視圖時清空選取，避免對看不見的帳號誤操作 */
+  useEffect(() => {
+    setSelectedIds(new Set())
+  }, [filter, showArchived])
+
   /* 新增對話框 */
   const [addOpen, setAddOpen] = useState(false)
   const [addTab, setAddTab] = useState<'login' | 'paste'>('login')
@@ -126,6 +140,9 @@ export function AccountsPage() {
     counts[a.status] = (counts[a.status] || 0) + 1
   })
   const filtered = filter === 'all' ? liveAccounts : liveAccounts.filter((a) => a.status === filter)
+  const selectedAccounts = liveAccounts.filter((a) => selectedIds.has(a.id))
+  const allVisibleSelected = filtered.length > 0 && filtered.every((a) => selectedIds.has(a.id))
+  const someVisibleSelected = filtered.some((a) => selectedIds.has(a.id))
 
   /* ── 新增 ── */
   function openAdd() {
@@ -294,6 +311,94 @@ export function AccountsPage() {
     } catch (e) {
       toast.error('操作失敗：' + errMsg(e))
     }
+  }
+
+  /* ── 批量操作 ── */
+  type BatchAccountsResponse = { updated: number; not_found?: string[]; failed?: string[] }
+
+  function toggleSelect(id: string) {
+    setSelectedIds((prev) => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
+  function toggleSelectAll() {
+    setSelectedIds((prev) => {
+      const next = new Set(prev)
+      if (filtered.every((a) => next.has(a.id))) {
+        filtered.forEach((a) => next.delete(a.id))
+      } else {
+        filtered.forEach((a) => next.add(a.id))
+      }
+      return next
+    })
+  }
+
+  function finishBatch(d: BatchAccountsResponse, message: string) {
+    if (d.updated > 0) toast.success(`${message} ${d.updated} 個帳號`)
+    if (d.not_found?.length) toast.warning(`${d.not_found.length} 個帳號不存在，已略過`)
+    if (!d.updated && !d.not_found?.length) toast.warning('沒有帳號被更新')
+    setSelectedIds(new Set())
+    invalidate()
+  }
+
+  function openBatchProxy() {
+    if (!selectedAccounts.length) return
+    const first = selectedAccounts[0]
+    const same = selectedAccounts.every((a) => a.proxy_id === first.proxy_id && a.proxy_url === first.proxy_url)
+    setBatchProxy(same && first.proxy_id ? first.proxy_id : PROXY_DIRECT)
+    setBatchProxyOpen(true)
+  }
+
+  async function doBatchProxy() {
+    if (!selectedAccounts.length) return
+    setBatchBusy(true)
+    try {
+      const d = await api<BatchAccountsResponse>('POST', '/accounts/batch', {
+        ids: selectedAccounts.map((a) => a.id),
+        action: 'set_proxy',
+        proxy_id: batchProxy === PROXY_DIRECT ? null : batchProxy,
+      })
+      setBatchProxyOpen(false)
+      finishBatch(d, '已修改出口線路')
+    } catch (e) {
+      toast.error('批量修改代理失敗：' + errMsg(e))
+    } finally {
+      setBatchBusy(false)
+    }
+  }
+
+  function batchSetEnabled(enabled: boolean) {
+    const ids = selectedAccounts.map((a) => a.id)
+    if (!ids.length) return
+    const verb = enabled ? '啟用' : '停止'
+    confirm({
+      title: `${verb}所選帳號調用`,
+      danger: !enabled,
+      description: (
+        <>
+          將對已選 <b>{ids.length}</b> 個帳號{enabled ? '恢復調用' : '停止調用'}。
+          {enabled ? '' : '停止後仍可在帳號池重新啟用。'}
+        </>
+      ),
+      onConfirm: async () => {
+        setBatchBusy(true)
+        try {
+          const d = await api<BatchAccountsResponse>('POST', '/accounts/batch', {
+            ids,
+            action: enabled ? 'enable' : 'disable',
+          })
+          finishBatch(d, enabled ? '已啟用' : '已停止')
+        } catch (e) {
+          toast.error(`${verb}失敗：` + errMsg(e))
+        } finally {
+          setBatchBusy(false)
+        }
+      },
+    })
   }
 
   /* ── 歸檔 ┐─ 歸檔＝停止調用，帳號移入歸檔區僅保留記錄 */
@@ -589,12 +694,40 @@ export function AccountsPage() {
         ))}
       </div>
 
+      {selectedAccounts.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2 rounded-lg border bg-muted/40 px-3 py-2">
+          <span className="text-sm font-medium">已選 {selectedAccounts.length} 個帳號</span>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button size="sm" variant="outline" disabled={batchBusy} onClick={openBatchProxy}>
+              <Network /> 修改代理
+            </Button>
+            <Button size="sm" variant="outline" disabled={batchBusy} onClick={() => batchSetEnabled(true)}>
+              <Power /> 啟用調用
+            </Button>
+            <Button size="sm" variant="outline" disabled={batchBusy} onClick={() => batchSetEnabled(false)}>
+              <PowerOff /> 停止調用
+            </Button>
+            <Button size="sm" variant="ghost" disabled={batchBusy} onClick={() => setSelectedIds(new Set())}>
+              取消選取
+            </Button>
+          </div>
+        </div>
+      )}
+
       {/* 帳號明細表 */}
       <Card>
         <CardContent className="overflow-x-auto px-0">
           <Table>
             <TableHeader>
               <TableRow>
+                <TableHead className="w-10 text-center">
+                  <Checkbox
+                    checked={allVisibleSelected ? true : someVisibleSelected ? 'indeterminate' : false}
+                    disabled={!filtered.length}
+                    onCheckedChange={toggleSelectAll}
+                    aria-label="全選目前篩選帳號"
+                  />
+                </TableHead>
                 <TableHead className="text-center">賬號</TableHead>
                 <TableHead className="w-20 text-center">狀態</TableHead>
                 <TableHead className="w-28 text-center">出口線路</TableHead>
@@ -609,13 +742,20 @@ export function AccountsPage() {
             <TableBody>
               {!filtered.length ? (
                 <TableRow>
-                  <TableCell colSpan={9} className="py-10 text-center text-sm text-muted-foreground">
+                  <TableCell colSpan={10} className="py-10 text-center text-sm text-muted-foreground">
                     尚無帳號，請點擊右上角「新增」
                   </TableCell>
                 </TableRow>
               ) : (
                 filtered.map((a) => (
                   <TableRow key={a.id}>
+                    <TableCell className="text-center">
+                      <Checkbox
+                        checked={selectedIds.has(a.id)}
+                        onCheckedChange={() => toggleSelect(a.id)}
+                        aria-label={`選擇 ${a.email || a.name || a.id}`}
+                      />
+                    </TableCell>
                     <TableCell>
                       <div className="flex items-center gap-1">
                         <EmailCell account={a} onCopy={() => void copyEmail(a)} />
@@ -767,6 +907,29 @@ export function AccountsPage() {
           </CardContent>
         </Card>
       )}
+
+      {/* 批量修改出口線路 */}
+      <Dialog open={batchProxyOpen} onOpenChange={setBatchProxyOpen}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>批量修改出口線路</DialogTitle>
+            <DialogDescription>
+              將套用到已選 {selectedAccounts.length} 個帳號；選擇「直連」會清除原有代理。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="flex flex-col gap-2">
+            <Label>出口線路</Label>
+            <ProxySelect value={batchProxy} onChange={setBatchProxy} proxies={proxies} />
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setBatchProxyOpen(false)}>取消</Button>
+            <Button disabled={batchBusy || !selectedAccounts.length} onClick={() => void doBatchProxy()}>
+              {batchBusy ? <Loader2 className="animate-spin" /> : null}
+              套用
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       {/* 新增帳號對話框：授權登入為預設分頁 */}
       <Dialog open={addOpen} onOpenChange={setAddOpen}>

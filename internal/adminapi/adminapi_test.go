@@ -278,6 +278,102 @@ func TestEditAccountLifecycle(t *testing.T) {
 	}
 }
 
+func TestBatchAccounts(t *testing.T) {
+	mux, st, _ := setup(t)
+	_, added := do(t, mux, st, http.MethodPost, "/admin/api/accounts", map[string]any{
+		"tokens": "tok-batch-a\ntok-batch-b",
+	})
+	ids := added["ids"].([]any)
+	idA, idB := str(t, ids[0]), str(t, ids[1])
+	profile, err := st.AddProxyProfile("批量代理", "http://127.0.0.1:1080", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	code, body := do(t, mux, st, http.MethodPost, "/admin/api/accounts/batch", map[string]any{
+		"ids":      []string{idA, idB, "missing"},
+		"action":   "set_proxy",
+		"proxy_id": profile.ID,
+	})
+	if code != http.StatusOK || num(t, body["updated"]) != 2 {
+		t.Fatalf("批量设置代理应更新 2 个: %d %v", code, body)
+	}
+	if missing, _ := body["not_found"].([]any); len(missing) != 1 || missing[0] != "missing" {
+		t.Fatalf("应报告缺失 ID: %v", body)
+	}
+	for _, id := range []string{idA, idB} {
+		acc := st.FindAny(id)
+		if acc.ProxyID == nil || *acc.ProxyID != profile.ID || acc.ProxyURL == nil || *acc.ProxyURL != profile.URL {
+			t.Fatalf("账号 %s 代理未更新: %+v", id, acc)
+		}
+	}
+
+	code, body = do(t, mux, st, http.MethodPost, "/admin/api/accounts/batch", map[string]any{
+		"ids": []string{idA, idB}, "action": "disable",
+	})
+	if code != http.StatusOK || num(t, body["updated"]) != 2 {
+		t.Fatalf("批量停用应更新 2 个: %d %v", code, body)
+	}
+	for _, id := range []string{idA, idB} {
+		acc := st.FindAny(id)
+		if acc.Enabled || acc.Status != model.StatusDisabled {
+			t.Fatalf("账号 %s 应停用: %+v", id, acc)
+		}
+	}
+
+	code, body = do(t, mux, st, http.MethodPost, "/admin/api/accounts/batch", map[string]any{
+		"ids": []string{idA, idB}, "action": "enable",
+	})
+	if code != http.StatusOK || num(t, body["updated"]) != 2 {
+		t.Fatalf("批量启用应更新 2 个: %d %v", code, body)
+	}
+	for _, id := range []string{idA, idB} {
+		acc := st.FindAny(id)
+		if !acc.Enabled || acc.Status != model.StatusActive {
+			t.Fatalf("账号 %s 应启用: %+v", id, acc)
+		}
+	}
+
+	// proxy_id:null 表示批量改回直连，必须同时清掉 proxy_url/proxy_id。
+	code, body = do(t, mux, st, http.MethodPost, "/admin/api/accounts/batch", map[string]any{
+		"ids": []string{idA, idB}, "action": "set_proxy", "proxy_id": nil,
+	})
+	if code != http.StatusOK || num(t, body["updated"]) != 2 {
+		t.Fatalf("批量改直连应更新 2 个: %d %v", code, body)
+	}
+	for _, id := range []string{idA, idB} {
+		acc := st.FindAny(id)
+		if acc.ProxyID != nil || acc.ProxyURL != nil {
+			t.Fatalf("账号 %s 应已改直连: %+v", id, acc)
+		}
+	}
+}
+
+func TestBatchAccountsValidation(t *testing.T) {
+	mux, st, _ := setup(t)
+	_, added := do(t, mux, st, http.MethodPost, "/admin/api/accounts", map[string]any{
+		"tokens": "tok-batch-validation",
+	})
+	id := str(t, added["ids"].([]any)[0])
+
+	cases := []struct {
+		body map[string]any
+		msg  string
+	}{
+		{map[string]any{"ids": []string{id}, "action": "unknown"}, "不支援的批量操作"},
+		{map[string]any{"ids": []string{}, "action": "enable"}, "請選擇至少一個帳號"},
+		{map[string]any{"ids": "not-array", "action": "enable"}, "請選擇至少一個帳號"},
+		{map[string]any{"ids": []string{id}, "action": "set_proxy"}, "缺少代理線路 ID"},
+		{map[string]any{"ids": []string{id}, "action": "set_proxy", "proxy_id": "missing"}, "代理配置不存在"},
+	}
+	for i, c := range cases {
+		code, body := do(t, mux, st, http.MethodPost, "/admin/api/accounts/batch", c.body)
+		if code != http.StatusBadRequest || str(t, body["detail"]) != c.msg {
+			t.Fatalf("用例 %d 应 400/%s: %d %v", i, c.msg, code, body)
+		}
+	}
+}
+
 func TestEditAccountValidation(t *testing.T) {
 	mux, st, _ := setup(t)
 	_, added := do(t, mux, st, http.MethodPost, "/admin/api/accounts", map[string]any{"tokens": "tok-x"})

@@ -222,6 +222,121 @@ func (h *Handler) handleDeleteAccounts(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+// maxBatchAccountIDs 限制單次批量操作規模，避免管理端誤送整庫 ID 或惡意請求
+// 長時間佔住 Store 鎖。
+const maxBatchAccountIDs = 1000
+
+// handleBatchAccounts 批量修改帳號：啟用／停用調用，或統一套用代理線路。
+// 與單筆端點共用 Store.SetEnabled / AssignProxyProfile，保持狀態語義一致；
+// 不存在的 ID 放入 not_found，落庫失敗的 ID 放入 failed 並回 500。
+func (h *Handler) handleBatchAccounts(w http.ResponseWriter, r *http.Request) {
+	payload, apiErr := decodeBody(r)
+	if apiErr != nil {
+		writeAPIError(w, apiErr)
+		return
+	}
+
+	action := strings.TrimSpace(strOf(payload["action"]))
+	switch action {
+	case "enable", "disable", "set_proxy":
+	default:
+		writeAPIError(w, errBadRequest("不支援的批量操作"))
+		return
+	}
+
+	rawIDs, ok := payload["ids"].([]any)
+	if !ok || len(rawIDs) == 0 {
+		writeAPIError(w, errBadRequest("請選擇至少一個帳號"))
+		return
+	}
+	ids := make([]string, 0, min(len(rawIDs), maxBatchAccountIDs))
+	seen := make(map[string]bool, len(rawIDs))
+	for _, raw := range rawIDs {
+		id, ok := raw.(string)
+		if !ok {
+			writeAPIError(w, errBadRequest("帳號 ID 必須是字串"))
+			return
+		}
+		id = strings.TrimSpace(id)
+		if id == "" || seen[id] {
+			continue
+		}
+		if len(ids) >= maxBatchAccountIDs {
+			writeAPIError(w, errBadRequest(fmt.Sprintf("一次最多操作 %d 個帳號", maxBatchAccountIDs)))
+			return
+		}
+		seen[id] = true
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		writeAPIError(w, errBadRequest("請選擇至少一個帳號"))
+		return
+	}
+
+	var profileID string
+	if action == "set_proxy" {
+		if _, ok := payload["proxy_id"]; !ok {
+			writeAPIError(w, errBadRequest("缺少代理線路 ID"))
+			return
+		}
+		// null / 空字串表示直連；非空必須是現有線路，避免批量寫入失效代理。
+		profileID = strOf(firstTruthy(payload["proxy_id"]))
+		if profileID != "" && !h.profileExists(profileID) {
+			writeAPIError(w, errBadRequest("代理配置不存在"))
+			return
+		}
+	}
+
+	updated := 0
+	notFound := make([]string, 0)
+	failed := make([]string, 0)
+	for _, id := range ids {
+		switch action {
+		case "enable", "disable":
+			acc := h.Store.FindAny(id)
+			if acc == nil {
+				notFound = append(notFound, id)
+				continue
+			}
+			ok, err := h.Store.SetEnabled(acc.Provider, id, action == "enable")
+			if err != nil {
+				failed = append(failed, id)
+				continue
+			}
+			if !ok {
+				notFound = append(notFound, id)
+				continue
+			}
+			updated++
+		case "set_proxy":
+			ok, err := h.Store.AssignProxyProfile(id, profileID)
+			if err != nil {
+				// 線路在預校驗後被並發刪除屬於管理端競爭，逐號返回失敗而不是
+				// 靜默跳過，讓管理員知道哪些帳號仍停在舊線路。
+				failed = append(failed, id)
+				continue
+			}
+			if !ok {
+				notFound = append(notFound, id)
+				continue
+			}
+			updated++
+		}
+	}
+
+	resp := map[string]any{"updated": updated}
+	if len(notFound) > 0 {
+		resp["not_found"] = notFound
+	}
+	if len(failed) > 0 {
+		resp["failed"] = failed
+		resp["detail"] = fmt.Sprintf("部分帳號批量操作失敗：%s", strings.Join(failed, ", "))
+		writeJSON(w, http.StatusInternalServerError, resp)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
 func (h *Handler) handleEditAccount(w http.ResponseWriter, r *http.Request) {
 	acc := h.Store.FindAny(r.PathValue("account_id"))
 	if acc == nil {

@@ -47,6 +47,7 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /admin/api/accounts", guard(h.handleListAccounts))
 	mux.HandleFunc("POST /admin/api/accounts", guard(h.handleAddAccounts))
 	mux.HandleFunc("DELETE /admin/api/accounts", guard(h.handleDeleteAccounts))
+	mux.HandleFunc("POST /admin/api/accounts/batch", guard(h.handleBatchAccounts))
 	mux.HandleFunc("PUT /admin/api/accounts/{account_id}", guard(h.handleEditAccount))
 	mux.HandleFunc("POST /admin/api/accounts/{account_id}/enabled", guard(h.handleSetEnabled))
 	mux.HandleFunc("POST /admin/api/accounts/{account_id}/archived", guard(h.handleSetArchived))
@@ -111,7 +112,6 @@ func writeError500(w http.ResponseWriter, err error) {
 }
 
 // marshalJSON 与 Python json.dumps(ensure_ascii=False) 对齐：不转义 HTML 字符。
-
 
 // decodeBody 解析 JSON 请求体；非法 JSON 一律 400
 // （FastAPI 为 422，仅错误码差异，detail 形态一致）。
