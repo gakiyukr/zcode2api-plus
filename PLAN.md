@@ -684,6 +684,34 @@ Previous read at ... by goroutine 11:
 验证：浏览器端到端（页面渲染、按钮禁用态、授权跳转、非法回调被拒、关闭态切换）+
 配额 429 实测 + 未完成授权时确认零账号入池；`go test ./...` 与 `-race` 全绿。
 
+### M15 ZCode 4.2.1 上游適配（2026-12-27）
+
+對應 magpie zcode 插件 0.1.74～0.1.89 的上游變更，修復「上游靜默拒絕請求
+（返回空信封，upstream_version_refused）」：
+
+- [x] **客戶端版本**：預設 `4.2.1`（原 `4.0.0` 已被 zcode.z.ai 停止服務，回
+  `200 {"code":0,"msg":"","logid":"…"}` 空信封）；環境變數
+  `ZCODE_CLIENT_VERSION`（別名 `ZCODE_APP_VERSION`）優先，其次讀本機 ZCode
+  客戶端已解包的最高 engine 版本（`~/.zcode/v2/runtime/provider/<平台>/<版本>`），
+  最後回退 `4.2.1`。— `internal/config/config.go`
+- [x] **Start Plan 請求體對齊 ZCode 4.x**（magpie 0.1.78）：system 三塊改為
+  `cliPrefix` / 單段 stable / `dynamicBehavior + sessionGuidance + contextManagement
+  + finishingWork + memoryNotes + 呼叫方文本`；環境、桌面上下文、powered-by
+  （`account:zai-start-plan/<model>`）與日期移入首個 meta user turn；日期按帳號
+  SKU 時區計算。— `internal/upstream/{request.go,zcode_system.json}`
+- [x] **Start Plan 攜帶 `X-Device-Mid`**（magpie 0.1.78）：僅 zcode.z.ai（JWT）
+  請求帶帳號專屬 device_mid；api.z.ai（Coding Plan）不帶。
+- [x] **第三方客戶端開場白中和**（magpie 0.1.87）：omp / pi / Codex 的身份句
+  替換為 `You are a coding assistant.`，避免上游風控把非 ZCode 客戶端判為違規代理。
+- [x] **停用帳號長時間隔離**（magpie 0.1.85）：405/3012 且含
+  suspended/misuse/non-ZCode client/違規/停用/封禁 等文案時冷卻 24 小時
+  （`ZCODE_SUSPENSION_HOLD_SECONDS`，預設 86400）；一般 3012 維持
+  `ZCODE_RESTRICTED_COOLDOWN`（1800s）。gateway 與 asyncpool 共用
+  `gateway.RestrictedCooldown`。
+- [x] **驗證**：`gofmt`、`go vet ./...`、`go test -count=1 ./...` 全綠；新增
+  config 版本解析、4.x prompt/meta turn/開場白中和、停用 3012 分類與引擎隔離測試。
+- [ ] **待真機驗收**：以 4.2.1 請求上游不再收到空信封；長時間運行未觸發 3012 停用。
+
 ### 审查中确认**无缺陷**的范围
 
 - 死锁：22 个 `Update` 调用点的闭包体逐一核对，无嵌套加锁（`model` 包方法皆不引用 `Store`）。

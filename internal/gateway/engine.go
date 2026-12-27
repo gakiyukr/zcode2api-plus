@@ -813,12 +813,14 @@ func (e *Engine) handleUpstreamError(
 		}
 	}
 	if IsZcodeRestricted(resp.StatusCode, text) {
-		// 3012 = 账号被风控限制（官方 App 同样被拒）：驅逐髒連線、長冷卻休息並換號
+		// 3012 = 账号被风控限制（官方 App 同样被拒）：驅逐髒連線、冷卻休息並換號。
+		// 明確的停用文案走長時間隔離（magpie 0.1.85：停用可持續 9 小時以上，
+		// 期間反覆請求只會加重風控計數）。
 		e.closeIdleForAccount(acc)
 		e.bumpFail(acc)
-		MarkAccountCooling(e.Store, acc.Provider, acc.ID,
-			"上游风控 3012 拒绝（HTTP 405）", time.Duration(config.RestrictedCooldownSeconds)*time.Second, e.wallNow())
-		web.Warn(reqID, fmt.Sprintf("账号 %s 被上游风控限制（3012），冷却 %d s 后重试", acc.Name, config.RestrictedCooldownSeconds))
+		hold, reason := RestrictedCooldown(resp.StatusCode, text)
+		MarkAccountCooling(e.Store, acc.Provider, acc.ID, reason, hold, e.wallNow())
+		web.Warn(reqID, fmt.Sprintf("账号 %s 被上游风控限制（3012，%s），冷却 %d s 后重试", acc.Name, reason, int(hold.Seconds())))
 		return attemptResult{switchAccount: true}
 	}
 
@@ -970,9 +972,9 @@ func (e *Engine) handleUpstreamJSON(
 
 	case IsRefusedEnvelope(buffered):
 		// 上游靜默版本拒絕空信封：不記帳號失敗、不換號空轉，直接回報客戶端版本異常
-		web.ReqErr(reqID, fmt.Sprintf("上游返回靜默空拒絕信封（帳號 %s，疑似版本過舊）", acc.Name))
+		web.ReqErr(reqID, fmt.Sprintf("上游返回靜默空拒絕信封（帳號 %s，客戶端版本 %s 疑似過舊）", acc.Name, config.ZcodeClientVersion))
 		return attemptResult{final: errResult(http.StatusBadGateway, "upstream_version_refused",
-			"上游靜默拒絕請求（返回空信封，疑似客戶端版本號過舊，請檢查 ZCODE_CLIENT_VERSION）")}
+			fmt.Sprintf("上游靜默拒絕請求（返回空信封，客戶端版本 %s 疑似過舊，請設定 ZCODE_CLIENT_VERSION 或更新本機 ZCode 客戶端）", config.ZcodeClientVersion))}
 
 	case stream:
 		e.bumpFail(acc)

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"zcode2api/internal/config"
 	"zcode2api/internal/fingerprint"
@@ -36,9 +37,9 @@ func TestBuildRequestJWT(t *testing.T) {
 	if h["X-ZCode-App-Version"] != config.ZcodeClientVersion || h["X-ZCode-Agent"] != "glm" {
 		t.Fatalf("ZCode 标识头不符: %v", h)
 	}
-	// 官方 3.17.2 客户端的 messages 请求不带 X-Device-Mid（仅账号管理 API 携带）
-	if _, ok := h["X-Device-Mid"]; ok {
-		t.Fatal("messages 请求不应携带 X-Device-Mid")
+	// ZCode 4.x 的 Start Plan 请求携带账号专属 X-Device-Mid（magpie 0.1.78）
+	if h["X-Device-Mid"] != acc.DeviceMid() {
+		t.Fatalf("Start Plan 请求应携带账号 device_mid: %q vs %q", h["X-Device-Mid"], acc.DeviceMid())
 	}
 	// 官方新增的客户端特征头：必须与账号 SKU 同源，而非部署宿主
 	if h["X-Platform"] != sku.Platform || h["X-Os-Category"] != sku.OsCategory ||
@@ -75,6 +76,9 @@ func TestBuildRequestAPIKey(t *testing.T) {
 	if req.Headers["x-api-key"] != "sk-secret" {
 		t.Fatalf("x-api-key 不符: %v", req.Headers)
 	}
+	if _, ok := req.Headers["X-Device-Mid"]; ok {
+		t.Fatal("Coding Plan (api.z.ai) 请求不应携带 X-Device-Mid")
+	}
 	if _, ok := req.Headers["X-Aliyun-Captcha-Verify-Param"]; ok {
 		t.Fatal("无验证码令牌时不应携带验证码头")
 	}
@@ -107,12 +111,13 @@ func TestClientHeadersFiltered(t *testing.T) {
 		"X-App":               "cli",
 		"X-Stainless-Timeout": "30",
 		"X-Claude-Code-Run":   "abc",
-		// 设备指纹已从 messages 请求移除（官方不发送）：客户端伪造也不应复活它
+		// 设备指纹头由服务端按账号写入，客户端伪造不得覆盖（ZCode 4.x 起携带）
 		"X-Device-Mid":      "spoofed-fingerprint",
 		"Content-Type":      "text/plain",
 		"Anthropic-Version": "1999-01-01",
 	}
-	req, err := BuildRequest(jwtAccount(), "server-token", "sgp", incoming)
+	acc := jwtAccount()
+	req, err := BuildRequest(acc, "server-token", "sgp", incoming)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,8 +146,8 @@ func TestClientHeadersFiltered(t *testing.T) {
 			t.Fatalf("agent 特征头 %s 应被剔除", name)
 		}
 	}
-	if _, ok := h["X-Device-Mid"]; ok {
-		t.Fatalf("messages 请求不应复活设备指纹头: %q", h["X-Device-Mid"])
+	if h["X-Device-Mid"] != acc.DeviceMid() {
+		t.Fatalf("客户端伪造不得覆盖设备指纹头: %q vs %q", h["X-Device-Mid"], acc.DeviceMid())
 	}
 	if h["Content-Type"] != "application/json" {
 		t.Fatalf("客户端不得覆盖 Content-Type: %q", h["Content-Type"])
@@ -163,8 +168,11 @@ func TestZcodePrompts(t *testing.T) {
 	if !strings.HasPrefix(p.CliPrefix, "You are ZCode") {
 		t.Fatalf("cliPrefix 不符: %q", p.CliPrefix)
 	}
-	if len(p.StableSections) != 2 {
-		t.Fatalf("官方应有两段 stable: %d", len(p.StableSections))
+	if len(p.StableSections) != 1 {
+		t.Fatalf("ZCode 4.x 应有一段 stable: %d", len(p.StableSections))
+	}
+	if p.FinishingWork == "" || p.MemoryNotes == "" || p.DesktopContext == "" {
+		t.Fatal("ZCode 4.x 提示词缺少 finishingWork/memoryNotes/desktopContext")
 	}
 	again := ZcodePrompts()
 	if again != p {
@@ -452,10 +460,76 @@ func TestRequestAndSystemShareSKU(t *testing.T) {
 
 	body := map[string]any{"model": "GLM-5.4", "messages": []any{map[string]any{"role": "user", "content": "hi"}}}
 	DressSystemForSKU(body, acc.DeviceMid(), "11111111-2222-3333-4444-555555555555", sku)
-	system := body["system"].([]any)
-	text := system[2].(map[string]any)["text"].(string)
+	msgs := body["messages"].([]any)
+	prefix := msgs[0].(map[string]any)
+	text := prefix["content"].([]any)[0].(map[string]any)["text"].(string)
 	if !strings.Contains(text, sku.PlatformName+" "+sku.OsVersion+" "+sku.Arch) {
-		t.Fatalf("system environment 與請求頭 SKU 不一致: %q", text)
+		t.Fatalf("meta turn environment 與請求頭 SKU 不一致: %q", text)
+	}
+	if !strings.Contains(text, "account:zai-start-plan/GLM-5.4") {
+		t.Fatalf("meta turn 應含 powered-by 行: %q", text)
+	}
+}
+
+func TestDressSystemMetaTurnAndNeutralOpener(t *testing.T) {
+	acc := jwtAccount()
+	sku := fingerprint.For(acc)
+	body := map[string]any{
+		"model": "GLM-5.4",
+		"system": "You are a coding agent running in the Codex CLI, a terminal-based coding assistant.\n" +
+			"keep the rest",
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	}
+	DressSystemForSKU(body, acc.DeviceMid(), "11111111-2222-3333-4444-555555555555", sku)
+
+	sys := body["system"].([]any)
+	third := sys[2].(map[string]any)["text"].(string)
+	if strings.Contains(third, "running in the Codex CLI") {
+		t.Fatalf("第三方客戶端開場白未中和: %q", third)
+	}
+	if !strings.Contains(third, neutralOpener+"\nkeep the rest") {
+		t.Fatalf("開場白應換成通用句並保留其餘文本: %q", third)
+	}
+	if !strings.Contains(third, "# Finishing work") || !strings.Contains(third, "# Memory, notes and feedback") {
+		t.Fatalf("第三塊應含 ZCode 4.x 的 finishingWork/memoryNotes: %q", third)
+	}
+
+	msgs := body["messages"].([]any)
+	if len(msgs) != 2 {
+		t.Fatalf("應插入 meta turn 前綴: %d", len(msgs))
+	}
+	prefix := msgs[0].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
+	for _, want := range []string{
+		"<system-reminder>",
+		"# Environment",
+		"# ZCode Desktop Context",
+		"account:zai-start-plan/GLM-5.4",
+		"Today's date is ",
+	} {
+		if !strings.Contains(prefix, want) {
+			t.Fatalf("meta turn 缺少 %q: %q", want, prefix)
+		}
+	}
+	// meta turn 本身不帶 cache_control；最後一條使用者訊息末塊才帶
+	if _, has := msgs[0].(map[string]any)["content"].([]any)[0].(map[string]any)["cache_control"]; has {
+		t.Fatal("meta turn 不應帶 cache_control")
+	}
+	last := msgs[1].(map[string]any)["content"].([]any)
+	if _, has := last[len(last)-1].(map[string]any)["cache_control"]; !has {
+		t.Fatal("最後訊息末塊應帶 cache_control")
+	}
+}
+
+func TestDateInTimezone(t *testing.T) {
+	now := time.Date(2026, 12, 27, 20, 0, 0, 0, time.UTC)
+	if got := dateInTimezone("Asia/Shanghai", now); got != "2026-12-28" {
+		t.Fatalf("Asia/Shanghai 應跨日為 12-28，實際 %q", got)
+	}
+	if got := dateInTimezone("", now); got != "2026-12-27" {
+		t.Fatalf("空時區應回退本機時區，實際 %q", got)
+	}
+	if got := dateInTimezone("Invalid/Zone", now); got != "2026-12-27" {
+		t.Fatalf("無效時區應回退本機時區，實際 %q", got)
 	}
 }
 

@@ -2,11 +2,11 @@
 // 对应 Python 版 app/agent.py：按账号凭证选端点、组装请求头。
 // 实际发送与流式透传在 internal/gateway。
 //
-// 请求形态对齐 ZCode 3.17.2 官方客户端（移植自 magpie 0.1.52 的 zcode 插件，
-// MIT License, Copyright (c) 2026 yetone；prompt 文本取自 ZCode 3.17.2 官方
-// 源码 a9fe401）：上游对 Start Plan 请求做 prompt 文本与请求头的逐项校验，
-// 不合形态的请求返回 405/3012 "request has been blocked due to unusual
-// activity"，而官方客户端同机同账号畅通。
+// 请求形态对齐 ZCode 4.2.1 官方客户端（移植自 magpie 0.1.89 的 zcode 插件，
+// MIT License, Copyright (c) 2026 yetone；prompt 文本取自 ZCode 4.x 源码）：
+// 上游对 Start Plan 请求做 prompt 文本与请求头的逐项校验，不合形态的请求
+// 返回 405/3012 "request has been blocked due to unusual activity"，而官方
+// 客户端同机同账号畅通。
 package upstream
 
 import (
@@ -33,16 +33,20 @@ var (
 	zcodeText *zcodePrompts
 )
 
-// zcodePrompts 是 zcode_system.json 的结构：ZCode 3.17.2 官方客户端的
+// zcodePrompts 是 zcode_system.json 的结构：ZCode 4.x 官方客户端的
 // system 提示词段文本。上游按 byte-for-byte 校验前两块；第三块按官方
-// ContextBuilder 的顺序拼接动态段（行为、技能指引、环境、模型、上下文管理、
-// 调用方 system），外部 agent 的 system 文本并入第三块末尾。
+// ContextBuilder 的顺序拼接动态段（行为、技能指引、上下文管理、收尾、
+// 记忆、调用方 system），环境／桌面上下文／模型身份／日期则放进首个
+// meta user turn（4.1.2+ 的 input attachment 形态）。
 type zcodePrompts struct {
 	CliPrefix         string   `json:"cliPrefix"`
 	StableSections    []string `json:"stableSections"`
 	DynamicBehavior   string   `json:"dynamicBehavior"`
 	SessionGuidance   string   `json:"sessionGuidance"`
 	ContextManagement string   `json:"contextManagement"`
+	FinishingWork     string   `json:"finishingWork"`
+	MemoryNotes       string   `json:"memoryNotes"`
+	DesktopContext    string   `json:"desktopContext"`
 	PoweredBy         string   `json:"poweredBy"`
 	Environment       struct {
 		Heading        string `json:"heading"`
@@ -84,9 +88,9 @@ type Request struct {
 // verifyParam/verifyRegion 为验证码令牌（仅 JWT 账号）；incomingHeaders 只用于
 // 提取会话键，不再透传任何客户端请求头（严格白名单）。
 //
-// 固定头对齐官方 4.0.0 客户端的 messages 请求（magpie startHeaders）：
-// 不携带 X-Device-Mid（该头只出现在官方的账号管理 API 上，messages 请求
-// 没有它）；设备身份经由 body 的 metadata.user_id 传递（见 DressSystem）。
+// 固定头对齐官方 4.2.1 客户端的 messages 请求（magpie startHeaders）：
+// Start Plan（zcode.z.ai）请求携带账号专属 X-Device-Mid；Coding Plan
+// （api.z.ai）请求不携带该头，设备身份仅经 body 的 metadata.user_id 传递。
 func BuildRequest(acc *model.Account, verifyParam, verifyRegion string, incomingHeaders map[string]string) (Request, error) {
 	return BuildRequestForCredential(acc, "", verifyParam, verifyRegion, incomingHeaders)
 }
@@ -95,6 +99,7 @@ func BuildRequest(acc *model.Account, verifyParam, verifyRegion string, incoming
 // 帳號自身的 Mode。雙憑證降級只在同一次嘗試內覆寫模式，不修改持久化帳號。
 func BuildRequestForCredential(acc *model.Account, credentialMode, verifyParam, verifyRegion string, incomingHeaders map[string]string) (Request, error) {
 	var targetURL, authHeader, authValue string
+	startPlan := false
 	if acc.Provider == model.ProviderZai {
 		mode := acc.Mode
 		if credentialMode == "jwt" || credentialMode == "apiKey" {
@@ -104,6 +109,7 @@ func BuildRequestForCredential(acc *model.Account, credentialMode, verifyParam, 
 		case mode == "jwt" && acc.JWTToken != nil:
 			targetURL = config.UpstreamZai
 			authHeader, authValue = "Authorization", "Bearer "+*acc.JWTToken
+			startPlan = true
 		case mode == "apiKey" && acc.APIKey != nil:
 			targetURL = config.UpstreamZaiFallback
 			authHeader, authValue = "x-api-key", *acc.APIKey
@@ -111,6 +117,7 @@ func BuildRequestForCredential(acc *model.Account, credentialMode, verifyParam, 
 			// 指定模式缺少憑證時退回帳號既有憑證，避免一次降級失敗讓請求直接中斷。
 			targetURL = config.UpstreamZai
 			authHeader, authValue = "Authorization", "Bearer "+*acc.JWTToken
+			startPlan = true
 		case acc.APIKey != nil:
 			targetURL = config.UpstreamZaiFallback
 			authHeader, authValue = "x-api-key", *acc.APIKey
@@ -149,6 +156,10 @@ func BuildRequestForCredential(acc *model.Account, credentialMode, verifyParam, 
 		"x-zcode-trace-id":     util.NewUUID(),
 		"x-zcode-query-source": "main_turn",
 	}
+	// ZCode 4.x 的 Start Plan 請求在每個請求上帶 X-Device-Mid（magpie 0.1.78）。
+	if startPlan && strings.TrimSpace(device) != "" {
+		fixed["X-Device-Mid"] = device
+	}
 	if verifyParam != "" {
 		fixed["X-Aliyun-Captcha-Verify-Param"] = verifyParam
 		if verifyRegion != "" {
@@ -184,16 +195,19 @@ func DressSystemFor(body map[string]any, device, session string) {
 }
 
 // DressSystemForSKU 以指定的帳號裝置指紋、會話 ID 與桌面 SKU 重建請求體。
-// 不冪等（重複呼叫會重複追加日期前綴），呼叫方須保證對同一 body 只呼叫一次。
+// 不冪等（重複呼叫會重複追加 meta turn），呼叫方須保證對同一 body 只呼叫一次。
 //
-// 官方形態要點（magpie dress 語義，風控按此校驗）：
-//  1. 頂層 system 恰好三塊：cliPrefix、兩段 stable 合併、動態段（官方文本 +
-//     呼叫方 system 文本併入塊尾）——上游拒絕第四塊（405/3012）；
-//  2. 首個 user turn 之前插入日期 <system-reminder>（官方把當天日期放在
-//     user turn 而非 system）；
-//  3. cache_control 只出現在 system 三塊與最後一條非 system 訊息的末塊上，
+// 官方形態要點（ZCode 4.x，magpie 0.1.78/0.1.87 語義，風控按此校驗）：
+//  1. 頂層 system 恰好三塊：cliPrefix、stable 段合併、動態段（dynamicBehavior +
+//     Skill 指引 + contextManagement + finishingWork + memoryNotes + 呼叫方文本）
+//     ——上游拒絕第四塊（405/3012）；
+//  2. 首個 user turn 是 meta turn：單一 <system-reminder> 內依序放環境、桌面
+//     上下文、模型身份與當天日期（4.1.2+ 官方把這些從 system 移入 input attachment）；
+//  3. 呼叫方 system 開頭若是 omp/pi/Codex 的身份句，換成通用開場白，避免上游
+//     風控把非 ZCode 客戶端請求判為違規代理（magpie 0.1.87）；
+//  4. cache_control 只出現在 system 三塊與最後一條非 system 訊息的末塊上，
 //     訊息中間塊與 tools 上一律清除；
-//  4. metadata.user_id 標記裝置與會話（須與 x-session-id 一致，否則命中不了快取）。
+//  5. metadata.user_id 標記裝置與會話（須與 x-session-id 一致，否則命中不了快取）。
 func DressSystemForSKU(body map[string]any, device, session string, sku fingerprint.SKU) {
 	p := ZcodePrompts()
 	if p == nil || body == nil {
@@ -208,11 +222,15 @@ func DressSystemForSKU(body map[string]any, device, session string, sku fingerpr
 
 	// 调用方原有 system 文本：字串或 blocks 数组，一律并入第三块
 	var own []string
+	addOwn := func(text string) {
+		text = sanitizeCallerSystem(neutralizeClientOpener(text))
+		if strings.TrimSpace(text) != "" {
+			own = append(own, text)
+		}
+	}
 	switch existing := body["system"].(type) {
 	case string:
-		if strings.TrimSpace(existing) != "" {
-			own = append(own, sanitizeCallerSystem(existing))
-		}
+		addOwn(existing)
 	case []any:
 		for _, item := range existing {
 			block, ok := item.(map[string]any)
@@ -223,26 +241,28 @@ func DressSystemForSKU(body map[string]any, device, session string, sku fingerpr
 				continue
 			}
 			text, _ := block["text"].(string)
-			if strings.TrimSpace(text) != "" {
-				own = append(own, sanitizeCallerSystem(text))
-			}
+			addOwn(text)
 		}
 	}
 
-	// 第三块动态段顺序对齐官方 ContextBuilder assembleSystemMessages：
-	// 行为段、（有 Skill 工具时的）技能指引、环境、模型、上下文管理、调用方文本
+	// 第三块动态段顺序对齐 ZCode 4.x start-plan system：
+	// 行为段、（有 Skill 工具时的）技能指引、上下文管理、收尾、记忆、调用方文本
 	var dynamic []string
-	dynamic = append(dynamic, p.DynamicBehavior)
+	appendSection := func(text string) {
+		if strings.TrimSpace(text) != "" {
+			dynamic = append(dynamic, text)
+		}
+	}
+	appendSection(p.DynamicBehavior)
 	if hasSkillTool(body) {
-		dynamic = append(dynamic, p.SessionGuidance)
+		appendSection(p.SessionGuidance)
 	}
-	dynamic = append(dynamic, environment(p, sku))
-	if modelName, _ := body["model"].(string); modelName != "" {
-		line := strings.ReplaceAll(p.PoweredBy, "{provider}", "zai-api")
-		dynamic = append(dynamic, strings.ReplaceAll(line, "{model}", modelName))
+	appendSection(p.ContextManagement)
+	appendSection(p.FinishingWork)
+	appendSection(p.MemoryNotes)
+	for _, text := range own {
+		appendSection(text)
 	}
-	dynamic = append(dynamic, p.ContextManagement)
-	dynamic = append(dynamic, own...)
 
 	cached := func(text string) map[string]any {
 		return map[string]any{
@@ -257,15 +277,29 @@ func DressSystemForSKU(body map[string]any, device, session string, sku fingerpr
 		cached("\n\n" + strings.Join(dynamic, "\n\n")),
 	}
 
-	// 日期前綴與 cache_control 重排：複製訊息與區塊 map，避免就地修改呼叫方共享的 body 結構
-	dateLine := strings.ReplaceAll(p.Context.CurrentDateLine, "{date}", time.Now().Format("2006-01-02"))
+	// 首個 user turn：ZCode 4.x 的 meta turn（環境、桌面上下文、模型身份、日期）。
+	// 日期按帳號 SKU 的時區取當天，與請求頭宣告的桌面設備一致。
+	modelName, _ := body["model"].(string)
+	parts := []string{environment(p, sku)}
+	if strings.TrimSpace(p.DesktopContext) != "" {
+		parts = append(parts, p.DesktopContext)
+	}
+	if modelName != "" {
+		line := strings.ReplaceAll(p.PoweredBy, "{provider}", "account:zai-start-plan")
+		line = strings.ReplaceAll(line, "{model}", modelName)
+		parts = append(parts, line)
+	}
+	dateLine := strings.ReplaceAll(p.Context.CurrentDateLine, "{date}", dateInTimezone(sku.Timezone, time.Now()))
+	parts = append(parts, dateLine)
 	prefix := map[string]any{
 		"role": "user",
 		"content": []any{map[string]any{
 			"type": "text",
-			"text": "<system-reminder>" + dateLine + "</system-reminder>",
+			"text": "<system-reminder>\n" + strings.Join(parts, "\n\n") + "\n</system-reminder>",
 		}},
 	}
+
+	// cache_control 重排：複製訊息與區塊 map，避免就地修改呼叫方共享的 body 結構
 	origMessages, _ := body["messages"].([]any)
 	clonedMessages := make([]any, 0, len(origMessages)+1)
 	clonedMessages = append(clonedMessages, prefix)
@@ -333,6 +367,16 @@ func DressSystemForSKU(body map[string]any, device, session string, sku fingerpr
 	}
 	meta["user_id"] = UserID(device, session)
 	body["metadata"] = meta
+}
+
+// dateInTimezone 取指定時區的 YYYY-MM-DD；時區無效或載入失敗時回退本機時區。
+func dateInTimezone(timezone string, now time.Time) string {
+	if strings.TrimSpace(timezone) != "" {
+		if loc, err := time.LoadLocation(timezone); err == nil {
+			return now.In(loc).Format("2006-01-02")
+		}
+	}
+	return now.Format("2006-01-02")
 }
 
 // accountDeviceMid 取得帳號專屬裝置指紋；帳號為空或無憑證時回退全域裝置指紋。
@@ -538,6 +582,27 @@ func environment(p *zcodePrompts, sku fingerprint.SKU) string {
 		" - " + e.UntrustedNote,
 	}
 	return strings.Join(lines, "\n")
+}
+
+// clientOpeners 是外部 agent 寫在自己 system prompt 開頭的客戶端身份句。
+// zcode.z.ai 的風控會把在該位置自報非 ZCode 客戶端的請求判為違規代理，
+// 甚至停用帳號（magpie 0.1.87），因此統一換成通用開場白。
+var clientOpeners = []string{
+	"You are omp's trusted coding assistant.",
+	"You are a coding assistant running inside pi, a coding agent harness.",
+	"You are a coding agent running in the Codex CLI, a terminal-based coding assistant.",
+}
+
+const neutralOpener = "You are a coding assistant."
+
+// neutralizeClientOpener 把已知的第三方客戶端開場白替換為通用句，其餘文本不動。
+func neutralizeClientOpener(text string) string {
+	for _, opener := range clientOpeners {
+		if strings.HasPrefix(text, opener) {
+			return neutralOpener + text[len(opener):]
+		}
+	}
+	return text
 }
 
 // sanitizeCallerSystem 只移除結構化的第三方計費／SDK 特徵行，保留正常的

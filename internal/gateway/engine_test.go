@@ -482,8 +482,21 @@ func TestJWTInjectsSystemAndCaptcha(t *testing.T) {
 	if got := call.Header.Get("X-Platform"); got != sku.Platform {
 		t.Fatalf("請求頭平台未使用帳號 SKU: %q vs %+v", got, sku)
 	}
-	if text, _ := sys[2].(map[string]any)["text"].(string); !strings.Contains(text, sku.PlatformName+" "+sku.OsVersion+" "+sku.Arch) {
-		t.Fatalf("system environment 未使用帳號 SKU: %q", text)
+	if got := call.Header.Get("X-Device-Mid"); got != acc.DeviceMid() {
+		t.Fatalf("Start Plan 請求頭未使用帳號 device_mid: %q vs %q", got, acc.DeviceMid())
+	}
+	msgs, _ := call.Body["messages"].([]any)
+	if len(msgs) == 0 {
+		t.Fatal("JWT 請求應有 meta turn 前綴")
+	}
+	prefix, _ := msgs[0].(map[string]any)
+	blocks, _ := prefix["content"].([]any)
+	if len(blocks) == 0 {
+		t.Fatal("meta turn 缺少 content block")
+	}
+	prefixText, _ := blocks[0].(map[string]any)["text"].(string)
+	if !strings.Contains(prefixText, sku.PlatformName+" "+sku.OsVersion+" "+sku.Arch) {
+		t.Fatalf("meta turn environment 未使用帳號 SKU: %q", prefixText)
 	}
 	if got := f.st.Find(model.ProviderZai, acc.ID); got.UseCount != 1 {
 		t.Fatalf("use_count 应为 1")
@@ -1134,6 +1147,40 @@ func TestIsRefusedEnvelopeAndEngineIntercept(t *testing.T) {
 	got := f.st.Find(model.ProviderZai, a1.ID)
 	if got.Status != model.StatusActive || got.FailCount != 0 {
 		t.Fatalf("空信封不應汙染帳號狀態或增加 FailCount: status=%s fail=%d", got.Status, got.FailCount)
+	}
+}
+
+func TestSuspension3012HoldsAccountLong(t *testing.T) {
+	f := newFixture(t)
+	oldBrowser := config.CaptchaBrowserEnabled
+	config.CaptchaBrowserEnabled = true
+	t.Cleanup(func() { config.CaptchaBrowserEnabled = oldBrowser })
+	f.cm.SetConfigProvider(func(context.Context) (captcha.Config, error) {
+		return captcha.DefaultConfig, nil
+	})
+	f.cm.SetSolver(stubSolver{token: "token-1"})
+
+	a1, _ := f.st.AddAccount(model.ProviderZai, "s1", "header.payload.sig1")
+	_, _ = f.st.AddAccount(model.ProviderZai, "s2", "header.payload.sig2")
+	f.respond = func(call int, _ *http.Request) (int, http.Header, string) {
+		if call == 1 {
+			return http.StatusMethodNotAllowed, http.Header{"Content-Type": []string{"application/json"}},
+				`{"code":3012,"msg":"Your account has been suspended for misusing the Start Plan, such as proxying it to non-ZCode clients."}`
+		}
+		return http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, okUpstreamJSON
+	}
+
+	status, raw := f.post(t, msgBody(), "sk-test")
+	if status != http.StatusOK {
+		t.Fatalf("應換到第二個帳號成功: %d %s", status, raw)
+	}
+	got := f.st.Find(model.ProviderZai, a1.ID)
+	if got.Status != model.StatusCooling || got.CoolingUntil == nil {
+		t.Fatalf("停用帳號應標 cooling: status=%s until=%v", got.Status, got.CoolingUntil)
+	}
+	hold := *got.CoolingUntil - float64(time.Now().UnixNano())/1e9
+	if hold < float64(config.SuspensionHoldSeconds)-60 {
+		t.Fatalf("停用應長時間隔離（約 %ds），實際剩餘 %.0fs", config.SuspensionHoldSeconds, hold)
 	}
 }
 

@@ -4,8 +4,7 @@
 package config
 
 import (
-	"zcode2api/internal/util"
-
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+
+	"zcode2api/internal/util"
 )
 
 // osRelease 缓存 OsRelease() 的平台探测结果（探测只做一次）。
@@ -45,6 +46,112 @@ func envBool(key string, def bool) bool {
 		return false
 	}
 	return true
+}
+
+// parseSemver 解析嚴格的 x.y.z 版本號（三段非負整數）。
+func parseSemver(v string) (int, int, int, bool) {
+	parts := strings.Split(strings.TrimSpace(v), ".")
+	if len(parts) != 3 {
+		return 0, 0, 0, false
+	}
+	nums := make([]int, 3)
+	for i, part := range parts {
+		if part == "" {
+			return 0, 0, 0, false
+		}
+		n, err := strconv.Atoi(part)
+		if err != nil || n < 0 {
+			return 0, 0, 0, false
+		}
+		nums[i] = n
+	}
+	return nums[0], nums[1], nums[2], true
+}
+
+// semverNewer 回報 a 是否嚴格新於 b；任一方非 x.y.z 時回傳 false。
+func semverNewer(a, b string) bool {
+	amaj, amin, apat, aok := parseSemver(a)
+	bmaj, bmin, bpat, bok := parseSemver(b)
+	if !aok || !bok {
+		return false
+	}
+	if amaj != bmaj {
+		return amaj > bmaj
+	}
+	if amin != bmin {
+		return amin > bmin
+	}
+	return apat > bpat
+}
+
+// highestEngineVersion 掃描 ZCode runtime/provider/<平台>/<版本> 目錄，
+// 回傳最高的 x.y.z 版本號；找不到時回傳空串。
+func highestEngineVersion(root string) string {
+	platforms, err := os.ReadDir(root)
+	if err != nil {
+		return ""
+	}
+	best := ""
+	for _, platform := range platforms {
+		if !platform.IsDir() {
+			continue
+		}
+		versions, err := os.ReadDir(filepath.Join(root, platform.Name()))
+		if err != nil {
+			continue
+		}
+		for _, version := range versions {
+			if !version.IsDir() {
+				continue
+			}
+			name := version.Name()
+			if _, _, _, ok := parseSemver(name); !ok {
+				continue
+			}
+			if best == "" || semverNewer(name, best) {
+				best = name
+			}
+		}
+	}
+	return best
+}
+
+// installedZCodeVersion 讀取本機 ZCode 客戶端已解包的最高 engine 版本。
+// 目錄規則同 magpie：<dataBaseDir 或家目錄>/.zcode/v2/runtime/provider/<平台>/<版本>。
+func installedZCodeVersion() string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	base := home
+	settingPath := filepath.Join(home, ".zcode", "v2", "setting.json")
+	if data, err := os.ReadFile(settingPath); err == nil {
+		var setting struct {
+			DataBaseDir string `json:"dataBaseDir"`
+		}
+		if json.Unmarshal(data, &setting) == nil {
+			if dir := strings.TrimSpace(setting.DataBaseDir); dir != "" && filepath.IsAbs(dir) {
+				base = dir
+			}
+		}
+	}
+	return highestEngineVersion(filepath.Join(base, ".zcode", "v2", "runtime", "provider"))
+}
+
+// resolveClientVersion 決定向上游宣告的客戶端版本：
+// 環境變數（ZCODE_CLIENT_VERSION → ZCODE_APP_VERSION）> 本機已安裝且較新的
+// ZCode 客戶端 > DefaultClientVersion。
+func resolveClientVersion() string {
+	if v := strings.TrimSpace(os.Getenv("ZCODE_CLIENT_VERSION")); v != "" {
+		return v
+	}
+	if v := strings.TrimSpace(os.Getenv("ZCODE_APP_VERSION")); v != "" {
+		return v
+	}
+	if installed := installedZCodeVersion(); installed != "" && semverNewer(installed, DefaultClientVersion) {
+		return installed
+	}
+	return DefaultClientVersion
 }
 
 // ── 目录 ────────────────────────────────────────────────────────────────────
@@ -125,13 +232,20 @@ var (
 	// ZCode 计费 / 额度查询端点（不可配置，与官方客户端一致）。
 	ZcodeBillingBase = "https://zcode.z.ai/api/v1/zcode-plan"
 
-	// ZcodeClientVersion 對齊 ZCode 4.0.0 官方客戶端：上游對 Start Plan 請求
-	// 做版本級校驗，版本頭與請求形態不匹配會以 405/3012 拒絕。
-	ZcodeClientVersion = env("ZCODE_CLIENT_VERSION", "4.0.0")
+	// DefaultClientVersion 環境未指定且本機沒有較新 ZCode 客戶端時使用的版本。
+	// zcode.z.ai 已停止服務 4.0.0（回 200 空信封），需跟隨最新 ZCode 4.2.x。
+	DefaultClientVersion = "4.2.1"
+
+	// ZcodeClientVersion 是向上游宣告的 ZCode 客戶端版本：
+	// ZCODE_CLIENT_VERSION（或 magpie 慣例的 ZCODE_APP_VERSION）優先；
+	// 否則讀本機 ZCode 客戶端已解包的 engine 版本（取最高）；
+	// 都沒有時用 DefaultClientVersion。上游按此版本判定是否服務，
+	// 舊版本會被靜默拒絕（HTTP 200 空信封）。
+	ZcodeClientVersion = resolveClientVersion()
 	// ZcodeBillingVersion 計費／額度／領取鏈使用的客戶端版本號，預設與
 	// ZcodeClientVersion 一致，必要時可獨立覆蓋。
 	ZcodeBillingVersion = env("ZCODE_BILLING_VERSION", ZcodeClientVersion)
-	// ai-sdk/anthropic 是官方 CLI 請求 UA 的固定後綴（ZCode/4.0.0 ai-sdk/anthropic/3.0.81）。
+	// ai-sdk/anthropic 是官方 CLI 請求 UA 的固定後綴（ZCode/4.2.1 ai-sdk/anthropic/3.0.81）。
 	ZcodeSDKVersion = env("ZCODE_SDK_VERSION", "3.0.81")
 	// ZcodeClientPlatform 对齐官方 X-Platform（Node 的 process.platform-arch）。
 	ZcodeClientPlatform = env("ZCODE_CLIENT_PLATFORM", ClientPlatform())
@@ -151,6 +265,10 @@ var (
 	// RestrictedCooldownSeconds 上游风控 3012 拒绝后的账号冷却时长（账号级限制，
 	// 官方 App 同样被拒；magpie 观察为持续性限制，30 分钟后重试探测）。
 	RestrictedCooldownSeconds = envInt("ZCODE_RESTRICTED_COOLDOWN", 1800)
+	// SuspensionHoldSeconds 上游明确宣告 Start Plan 账号因违规使用（例如代理到
+	// 非 ZCode 客户端）被停用时的账号冷却时长。上游不给解封时间，观察到的停用
+	// 超过 9 小时，期间继续请求只会加重风控计数（magpie 0.1.85 设 24 小时）。
+	SuspensionHoldSeconds = max(60, envInt("ZCODE_SUSPENSION_HOLD_SECONDS", 86400))
 
 	// Start Plan 併發閘門與自適應收窄（對齊 magpie zcode 0.1.56~0.1.71）。
 	StartPlanAccountConcurrency = max(1, envInt("ZCODE_START_ACCOUNT_CONCURRENCY", 3))

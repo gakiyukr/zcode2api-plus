@@ -745,10 +745,9 @@ func (p *Pool) attemptUpstream(
 		if gateway.IsZcodeRestricted(resp.StatusCode, bodyText) {
 			p.closeIdleForAccount(acc)
 			p.bumpFail(acc)
-			gateway.MarkAccountCooling(p.Store, acc.Provider, acc.ID,
-				"上游风控 3012 拒绝（HTTP 405）",
-				time.Duration(config.RestrictedCooldownSeconds)*time.Second, time.Now().Round(0))
-			web.Warn(ticketID, fmt.Sprintf("账号 %s 被上游风控限制（3012），冷却 %d s 后重试", acc.Name, config.RestrictedCooldownSeconds))
+			hold, reason := gateway.RestrictedCooldown(resp.StatusCode, bodyText)
+			gateway.MarkAccountCooling(p.Store, acc.Provider, acc.ID, reason, hold, time.Now().Round(0))
+			web.Warn(ticketID, fmt.Sprintf("账号 %s 被上游风控限制（3012，%s），冷却 %d s 后重试", acc.Name, reason, int(hold.Seconds())))
 			return false, errNetwork{bodyText}
 		}
 
@@ -879,9 +878,9 @@ func (p *Pool) handleUpstreamJSON(
 
 	// 靜默版本淘汰空信封攔截：不記帳號失敗、不換號
 	if gateway.IsRefusedEnvelope(buffered) {
-		web.Warn(ticketID, fmt.Sprintf("上游返回空信封疑似客戶端版本過舊（帳號 %s），不計帳號失敗並終止請求", acc.Name))
+		web.Warn(ticketID, fmt.Sprintf("上游返回空信封疑似客戶端版本過舊（帳號 %s，版本 %s），不計帳號失敗並終止請求", acc.Name, config.ZcodeClientVersion))
 		p.emitError(ctx, ticketID,
-			"上游靜默拒絕請求（返回空信封，疑似客戶端版本號過舊，請檢查 ZCODE_CLIENT_VERSION）",
+			fmt.Sprintf("上游靜默拒絕請求（返回空信封，客戶端版本 %s 疑似過舊，請設定 ZCODE_CLIENT_VERSION 或更新本機 ZCode 客戶端）", config.ZcodeClientVersion),
 			"upstream_version_refused")
 		return false, errDelivered
 	}

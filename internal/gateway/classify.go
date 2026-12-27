@@ -11,6 +11,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"zcode2api/internal/config"
 )
 
 const (
@@ -176,6 +178,37 @@ func IsZcodeEdgeBlocked(statusCode int, text string) bool {
 func IsZcodeRestricted(statusCode int, text string) bool {
 	return statusCode == http.StatusMethodNotAllowed &&
 		!edgePageRe.MatchString(text)
+}
+
+// suspensionWordsRe 上游停用 Start Plan 帳號時使用的文案特徵（中英文）。
+// 與一般「request has been blocked due to unusual activity」區分：
+// 後者官方 App 同帳號稍後即可恢復，不構成停用。
+var suspensionWordsRe = regexp.MustCompile(`(?i)\bsuspended\b|misus|non-zcode client|违规|停用|封禁|代理到非\s*zcode`)
+
+// suspensionCodeRe 匹配無法解析為 JSON 時仍可辨識的 code=3012 文本。
+var suspensionCodeRe = regexp.MustCompile(`"code"\s*:\s*"?3012\b`)
+
+// IsZcodeSuspension 判斷 405/3012 是否為「Start Plan 被停用」的明確宣告。
+// 命中時應長時間隔離該帳號（上游不給解封時間，magpie 觀察可持續 9 小時以上）。
+func IsZcodeSuspension(statusCode int, text string) bool {
+	if statusCode < 400 || edgePageRe.MatchString(text) || !suspensionWordsRe.MatchString(text) {
+		return false
+	}
+	if UpstreamBusinessCode(text) == "3012" {
+		return true
+	}
+	return suspensionCodeRe.MatchString(text)
+}
+
+// RestrictedCooldown 回傳 405 風控拒絕的冷卻時長與原因：明確停用走 24 小時
+// （可經 ZCODE_SUSPENSION_HOLD_SECONDS 調整），其餘走 RestrictedCooldownSeconds。
+func RestrictedCooldown(statusCode int, text string) (time.Duration, string) {
+	if IsZcodeSuspension(statusCode, text) {
+		return time.Duration(config.SuspensionHoldSeconds) * time.Second,
+			"上游 Start Plan 已停用（違規使用，例如代理到非 ZCode 客戶端）"
+	}
+	return time.Duration(config.RestrictedCooldownSeconds) * time.Second,
+		"上游风控 3012 拒绝（HTTP 405）"
 }
 
 // Bare429ProbeReason 裸 429 雙號探測期寫入首號的冷卻原因標記；平反時嚴格比對此標記，

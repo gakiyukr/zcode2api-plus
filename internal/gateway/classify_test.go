@@ -3,6 +3,9 @@ package gateway
 import (
 	"net/http"
 	"testing"
+	"time"
+
+	"zcode2api/internal/config"
 )
 
 func TestIsCaptchaError(t *testing.T) {
@@ -171,5 +174,40 @@ func TestIsBare429(t *testing.T) {
 	}
 	if IsBare429(http.StatusServiceUnavailable, "", http.Header{}) {
 		t.Fatal("非 429 狀態碼不應判為裸 429")
+	}
+}
+
+func TestIsZcodeSuspension(t *testing.T) {
+	suspended := []string{
+		`{"code":3012,"msg":"Your account has been suspended for misusing the Start Plan, such as proxying it to non-ZCode clients. Please contact support if you believe this is a mistake."}`,
+		`{"code":"3012","message":"你的start plan 因违规使用（例如将其代理到非zcode客户端）已停用"}`,
+	}
+	for _, body := range suspended {
+		if !IsZcodeSuspension(http.StatusMethodNotAllowed, body) {
+			t.Fatalf("應識別為停用: %s", body)
+		}
+		hold, reason := RestrictedCooldown(http.StatusMethodNotAllowed, body)
+		if hold != time.Duration(config.SuspensionHoldSeconds)*time.Second {
+			t.Fatalf("停用應走長時間隔離: %v vs %ds", hold, config.SuspensionHoldSeconds)
+		}
+		if reason == "" {
+			t.Fatal("停用原因不應為空")
+		}
+	}
+
+	notSuspended := []string{
+		`{"code":3012,"msg":"request has been blocked due to unusual activity."}`,
+		`{"code":1211,"msg":"该模型已停用"}`,
+		`<html>errors.aliyun.com suspended</html>`,
+		`{"code":3012,"msg":"ok"}`,
+	}
+	for _, body := range notSuspended {
+		if IsZcodeSuspension(http.StatusMethodNotAllowed, body) {
+			t.Fatalf("不應誤判為停用: %s", body)
+		}
+		hold, _ := RestrictedCooldown(http.StatusMethodNotAllowed, body)
+		if hold != time.Duration(config.RestrictedCooldownSeconds)*time.Second {
+			t.Fatalf("一般 3012 應維持一般冷卻: %v", hold)
+		}
 	}
 }

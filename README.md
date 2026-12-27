@@ -105,6 +105,8 @@ sudo ./deploy/manage.sh docker-install         # Docker（未驗證）
 | `ZCODE_DUAL_CREDENTIAL_DEGRADE` | false | 雙憑證賬號 Start Plan 併發拒絕時降級 Coding Plan |
 | `ZCODE_EGRESS_PROBE_INTERVAL` | 600 | 匿名出口巡檢間隔（秒，0=關閉） |
 | `ZCODE_EGRESS_PROBE_WORKERS` | 4 | 出口巡檢併發上限 |
+| `ZCODE_CLIENT_VERSION` | 自動（本機 ZCode 版本，否則 `4.2.1`） | 宣告給上游的客戶端版本；別名 `ZCODE_APP_VERSION`。上游已停止服務 `4.0.0`（空信封靜默拒絕） |
+| `ZCODE_SUSPENSION_HOLD_SECONDS` | 86400 | 上游明確停用 Start Plan 帳號（405/3012 違規代理文案）後的隔離秒數 |
 
 訪客提交的邀請碼存於數據庫（後台「設置」頁可改），不走環境變量。
 
