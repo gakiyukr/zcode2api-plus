@@ -16,6 +16,8 @@ import (
 	"zcode2api/internal/quota"
 	"zcode2api/internal/store"
 	"zcode2api/internal/util"
+	"zcode2api/internal/vpngate"
+	"zcode2api/internal/warp"
 )
 
 // Handler 后台管理 HTTP 层。
@@ -24,6 +26,8 @@ type Handler struct {
 	Auth      *auth.Service
 	Captcha   *captcha.Manager
 	Quota     *quota.Service
+	Warp      *warp.Manager
+	VPNGate   *vpngate.Manager
 	StartedAt time.Time
 }
 
@@ -56,6 +60,7 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /admin/api/accounts/{account_id}/reset-stats", guard(h.handleResetStats))
 	mux.HandleFunc("GET /admin/api/status", guard(h.handleStatus))
 	mux.HandleFunc("GET /admin/api/proxies", guard(h.handleListProxies))
+	mux.HandleFunc("GET /admin/api/proxies/countries", guard(h.handleVPNGateCountries))
 	mux.HandleFunc("POST /admin/api/proxies", guard(h.handleAddProxy))
 	mux.HandleFunc("PUT /admin/api/proxies/{profile_id}", guard(h.handleUpdateProxy))
 	mux.HandleFunc("DELETE /admin/api/proxies/{profile_id}", guard(h.handleDeleteProxy))

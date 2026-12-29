@@ -712,6 +712,46 @@ Previous read at ... by goroutine 11:
   config 版本解析、4.x prompt/meta turn/開場白中和、停用 3012 分類與引擎隔離測試。
 - [ ] **待真機驗收**：以 4.2.1 請求上游不再收到空信封；長時間運行未觸發 3012 停用。
 
+### M16 內建 WARP 出口（2026-12-27）
+
+- [x] `internal/warp`：Cloudflare WARP 免費帳號註冊與 MASQUE 入網（移植自
+  Diniboy1123/usque，MIT）、Connect-IP over HTTP/3 隧道、netstack 使用者態 TCP/IP
+  與本機 SOCKS5（僅 CONNECT）出口，支援自動重連。
+- [x] 指定出口國家：內建 `us/de/fi/nl/gb/my` IPv6 輔助端點（同 usque-app 設計），
+  也可自訂 IPv6 輔助端點；先經輔助端點建立工作階段，再以封包目的地切換（QUIC 路徑
+  遷移）連到官方端點，最後經 Cloudflare trace 核對 `loc`，不符即重試。
+- [x] `ProxyProfile` 擴充 `kind:"warp"` 與憑證欄位；`UpdateWarpListen` 在監聽埠
+  變動時同步已指派帳號；刪除線路自動解除指派並回落直連。
+- [x] Admin API `/admin/api/proxies` 支援建立／更新／刪除 WARP 出口，回應遮蔽
+  私鑰、Token 與端點金鑰，並附帶隧道狀態與實測出口國家/IP。
+- [x] 前端「代理設定」頁新增 WARP 建立／編輯（國家選擇、自訂輔助端點）與狀態顯示。
+- [x] 測試：WARP 註冊 API 流程、國家參數驗證、store WARP 生命週期、Admin API
+  憑證遮蔽、既有代理測試；`WARP_LIVE_TEST=1` 實測本機註冊 + 隧道 + SOCKS5 出口成功，
+  並以自訂 IPv4 輔助端點（Oracle-JP UDP 中繼）驗證遷移後出口為 `JP`、SOCKS 經 WARP 可用。
+- [ ] 待驗收：內建國家輔助端點（orangesky.dev）目前從測試主機連線逾時，
+  指定國家需可達的輔助端點；自訂輔助端點與預設 WARP 已可用。
+
+### M17 VPN Gate 出口（2026-12-28）
+
+- [x] 引入 `third_party/minivpn`（GPL-3.0，取自 ooni/minivpn），修補兩處以相容
+  VPN Gate 節點：TLS 驗證加入伺服器中繼憑證、PeerID 為 0 時使用 P_DATA_V1 封包框架
+  （原實作只支援 P_DATA_V2，導致資料通道無回應）。
+- [x] `internal/vpngate`：下載／解析 VPN Gate 公開清單（CSV + Base64 OpenVPN 設定）、
+  過濾相容節點、依延遲排序與輪替、國家統計；OpenVPN 隧道 + wireguard netstack +
+  共用 `internal/localsocks` 本機 SOCKS5。
+- [x] **模式二（直接出口）**：`ProxyProfile` 新增 `kind:"vpngate"` 與 `VPNGateConfig`；
+  store 新增 `AddVPNGateProfile` / `UpdateVPNGateProfile` / `UpdateVPNGateListen`；
+  Admin API 與前端「代理設定」頁支援新增／編輯／刪除與狀態顯示。
+- [x] **模式一（WARP 前置通道）**：`WarpConfig` 新增 `HelperKind`（`builtin`／`custom`／
+  `vpngate`）；`warp.HelperFactory` 由 `vpngate.Manager.HelperFactory` 注入——在目標國家
+  拉起短暫 OpenVPN 隧道，經其 netstack 起本機 UDP 中繼供 WARP 建立工作階段，遷移完成後
+  自動關閉前置隧道。前端 WARP 表單可選前置通道來源與指定節點。
+- [x] 測試：`internal/vpngate` 清單解析／相容性／排序／國家統計／trace 解析單元測試；
+  `go vet ./...` 與全量 `go test ./...` 通過。
+- [x] Bero-DE 實測：VPN Gate 直接出口（`JP`，出口 `219.100.37.246`，admin probe 成功）；
+  WARP + VPN Gate 前置通道（指定節點 `219.100.37.212`，`JP` 出口 `104.28.243.105`）。
+- [ ] 注意：VPN Gate 志工節點不穩，自動挑選可能多次輪替；建議指定可用節點。
+
 ### 审查中确认**无缺陷**的范围
 
 - 死锁：22 个 `Update` 调用点的闭包体逐一核对，无嵌套加锁（`model` 包方法皆不引用 `Store`）。

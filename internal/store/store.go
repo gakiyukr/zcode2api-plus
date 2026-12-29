@@ -434,11 +434,47 @@ func (s *Store) QuotaRefreshInterval() int {
 
 // ProxyProfile 命名代理出口（設定以 JSON 儲存在 meta 表中）。
 type ProxyProfile struct {
-	ID      string `json:"id"`
-	Name    string `json:"name"`
-	URL     string `json:"url"`
-	Enabled bool   `json:"enabled"`
+	ID      string         `json:"id"`
+	Name    string         `json:"name"`
+	URL     string         `json:"url"`
+	Enabled bool           `json:"enabled"`
+	Kind    string         `json:"kind,omitempty"` // ""/"url" = 手動代理；"warp" = 內建 WARP；"vpngate" = VPN Gate 出口
+	Warp    *WarpConfig    `json:"warp,omitempty"`
+	VPNGate *VPNGateConfig `json:"vpngate,omitempty"`
 }
+
+// WarpConfig 是 WARP 出口的憑證與設定；憑證只存在服務端，回傳 API 前須遮蔽。
+type WarpConfig struct {
+	Country string `json:"country,omitempty"`
+	// HelperKind 指定出口國家時的前置通道來源：
+	// "builtin"（內建 IPv6 端點，預設）、"custom"（Helper 欄位）、"vpngate"（VPN Gate）。
+	HelperKind     string `json:"helper_kind,omitempty"`
+	Helper         string `json:"helper,omitempty"`
+	Listen         string `json:"listen,omitempty"`
+	PrivateKey     string `json:"private_key,omitempty"`
+	EndpointV4     string `json:"endpoint_v4,omitempty"`
+	EndpointV6     string `json:"endpoint_v6,omitempty"`
+	EndpointPubKey string `json:"endpoint_pub_key,omitempty"`
+	DeviceID       string `json:"id,omitempty"`
+	AccessToken    string `json:"access_token,omitempty"`
+	IPv4           string `json:"ipv4,omitempty"`
+	IPv6           string `json:"ipv6,omitempty"`
+}
+
+// VPNGateConfig 是 VPN Gate 出口的設定：國家可留空（自動挑選），
+// Server 可指定偏好節點（IP 或主機名稱），Listen 是本機 SOCKS5 監聽位址。
+type VPNGateConfig struct {
+	Country string `json:"country,omitempty"`
+	Server  string `json:"server,omitempty"`
+	Listen  string `json:"listen,omitempty"`
+}
+
+// 前置通道來源代碼。
+const (
+	HelperBuiltin = "builtin"
+	HelperCustom  = "custom"
+	HelperVPNGate = "vpngate"
+)
 
 // ListProxyProfiles 列出全部代理线路。
 func (s *Store) ListProxyProfiles() []ProxyProfile {
@@ -513,6 +549,232 @@ func (s *Store) AddProxyProfile(name, url string, enabled bool) (ProxyProfile, e
 	profile := ProxyProfile{ID: "proxy-" + util.RandomHex(4), Name: name, URL: *normalized, Enabled: enabled}
 	profiles = append(profiles, profile)
 	return profile, s.saveProxyProfilesLocked(profiles)
+}
+
+// AddWarpProfile 新增內建 WARP 出口；listen 是本機 SOCKS5 監聽位址，
+// 帳號會透過 socks5h://<listen> 使用該出口。
+func (s *Store) AddWarpProfile(name string, cfg WarpConfig, listen string, enabled bool) (ProxyProfile, error) {
+	listen = strings.TrimSpace(listen)
+	if listen == "" {
+		return ProxyProfile{}, errors.New("WARP 監聽位址不能為空")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	profiles := s.listProxyProfilesLocked()
+	name = strings.TrimSpace(name)
+	existingNames := make(map[string]bool, len(profiles))
+	for _, p := range profiles {
+		existingNames[p.Name] = true
+	}
+	if name == "" {
+		for seq := len(profiles) + 1; ; seq++ {
+			candidate := fmt.Sprintf("WARP-%d", seq)
+			if !existingNames[candidate] {
+				name = candidate
+				break
+			}
+		}
+	}
+	if existingNames[name] {
+		return ProxyProfile{}, errors.New("代理名稱已存在")
+	}
+	cfg.Listen = listen
+	profile := ProxyProfile{
+		ID:      "proxy-" + util.RandomHex(4),
+		Name:    name,
+		URL:     "socks5h://" + listen,
+		Enabled: enabled,
+		Kind:    "warp",
+		Warp:    &cfg,
+	}
+	profiles = append(profiles, profile)
+	return profile, s.saveProxyProfilesLocked(profiles)
+}
+
+// AddVPNGateProfile 新增 VPN Gate 出口；listen 是本機 SOCKS5 監聽位址。
+func (s *Store) AddVPNGateProfile(name string, cfg VPNGateConfig, listen string, enabled bool) (ProxyProfile, error) {
+	listen = strings.TrimSpace(listen)
+	if listen == "" {
+		return ProxyProfile{}, errors.New("VPN Gate 監聽位址不能為空")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	profiles := s.listProxyProfilesLocked()
+	name = strings.TrimSpace(name)
+	existingNames := make(map[string]bool, len(profiles))
+	for _, p := range profiles {
+		existingNames[p.Name] = true
+	}
+	if name == "" {
+		for seq := len(profiles) + 1; ; seq++ {
+			candidate := fmt.Sprintf("VPN-Gate-%d", seq)
+			if !existingNames[candidate] {
+				name = candidate
+				break
+			}
+		}
+	}
+	if existingNames[name] {
+		return ProxyProfile{}, errors.New("代理名稱已存在")
+	}
+	cfg.Country = strings.ToUpper(strings.TrimSpace(cfg.Country))
+	cfg.Server = strings.TrimSpace(cfg.Server)
+	cfg.Listen = listen
+	profile := ProxyProfile{
+		ID:      "proxy-" + util.RandomHex(4),
+		Name:    name,
+		URL:     "socks5h://" + listen,
+		Enabled: enabled,
+		Kind:    "vpngate",
+		VPNGate: &cfg,
+	}
+	profiles = append(profiles, profile)
+	return profile, s.saveProxyProfilesLocked(profiles)
+}
+
+// UpdateVPNGateProfile 更新 VPN Gate 出口的名稱、國家、偏好節點與啟用狀態。
+func (s *Store) UpdateVPNGateProfile(profileID, name, country, server string, enabled bool) (ProxyProfile, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	profiles := s.listProxyProfilesLocked()
+	target := -1
+	for i, p := range profiles {
+		if p.ID == profileID && p.Kind == "vpngate" && p.VPNGate != nil {
+			target = i
+			break
+		}
+	}
+	if target < 0 {
+		return ProxyProfile{}, ErrNotFound
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		name = profiles[target].Name
+	}
+	for i, p := range profiles {
+		if i != target && p.Name == name {
+			return ProxyProfile{}, errors.New("代理名稱已存在")
+		}
+	}
+	profiles[target].Name = name
+	profiles[target].Enabled = enabled
+	profiles[target].VPNGate.Country = strings.ToUpper(strings.TrimSpace(country))
+	profiles[target].VPNGate.Server = strings.TrimSpace(server)
+	if err := s.saveProxyProfilesLocked(profiles); err != nil {
+		return ProxyProfile{}, err
+	}
+	return profiles[target], nil
+}
+
+// UpdateWarpProfile 更新 WARP 出口的名稱、出口國家、前置通道與啟用狀態（憑證不變）。
+func (s *Store) UpdateWarpProfile(profileID, name, country, helperKind, helper string, enabled bool) (ProxyProfile, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	profiles := s.listProxyProfilesLocked()
+	target := -1
+	for i, p := range profiles {
+		if p.ID == profileID && p.Kind == "warp" && p.Warp != nil {
+			target = i
+			break
+		}
+	}
+	if target < 0 {
+		return ProxyProfile{}, ErrNotFound
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		name = profiles[target].Name
+	}
+	for i, p := range profiles {
+		if i != target && p.Name == name {
+			return ProxyProfile{}, errors.New("代理名稱已存在")
+		}
+	}
+	profiles[target].Name = name
+	profiles[target].Enabled = enabled
+	profiles[target].Warp.Country = strings.ToLower(strings.TrimSpace(country))
+	profiles[target].Warp.HelperKind = strings.ToLower(strings.TrimSpace(helperKind))
+	profiles[target].Warp.Helper = strings.TrimSpace(helper)
+	if err := s.saveProxyProfilesLocked(profiles); err != nil {
+		return ProxyProfile{}, err
+	}
+	return profiles[target], nil
+}
+
+// UpdateWarpListen 更新 WARP 出口的本機監聽位址，並同步已指派帳號的 ProxyURL。
+func (s *Store) UpdateWarpListen(profileID, listen string) (ProxyProfile, error) {
+	if strings.TrimSpace(listen) == "" {
+		return ProxyProfile{}, errors.New("WARP 監聽位址不能為空")
+	}
+	return s.updateLocalListen(profileID, listen, func(p *ProxyProfile) bool {
+		return p.Kind == "warp" && p.Warp != nil
+	}, func(p *ProxyProfile) { p.Warp.Listen = listen })
+}
+
+// UpdateVPNGateListen 更新 VPN Gate 出口的本機監聽位址，並同步已指派帳號的 ProxyURL。
+func (s *Store) UpdateVPNGateListen(profileID, listen string) (ProxyProfile, error) {
+	if strings.TrimSpace(listen) == "" {
+		return ProxyProfile{}, errors.New("VPN Gate 監聽位址不能為空")
+	}
+	return s.updateLocalListen(profileID, listen, func(p *ProxyProfile) bool {
+		return p.Kind == "vpngate" && p.VPNGate != nil
+	}, func(p *ProxyProfile) { p.VPNGate.Listen = listen })
+}
+
+// updateLocalListen 是 WARP / VPN Gate 共用的監聽位址更新：
+// 代理表與關聯帳號包入單一 SQLite 交易，提交成功後再統一套用記憶體狀態。
+func (s *Store) updateLocalListen(profileID, listen string, match func(*ProxyProfile) bool, apply func(*ProxyProfile)) (ProxyProfile, error) {
+	newURL := "socks5h://" + listen
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	profiles := s.listProxyProfilesLocked()
+	target := -1
+	for i := range profiles {
+		if profiles[i].ID == profileID && match(&profiles[i]) {
+			target = i
+			break
+		}
+	}
+	if target < 0 {
+		return ProxyProfile{}, ErrNotFound
+	}
+	apply(&profiles[target])
+	profiles[target].URL = newURL
+	data, err := util.MarshalJSON(profiles)
+	if err != nil {
+		return ProxyProfile{}, err
+	}
+	raw := string(data)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return ProxyProfile{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := setMetaExec(tx, "proxy_profiles", raw); err != nil {
+		return ProxyProfile{}, err
+	}
+	var affected []*model.Account
+	for _, acc := range s.allAccountsLocked() {
+		if acc.ProxyID != nil && *acc.ProxyID == profileID {
+			clone := acc.Clone()
+			u := newURL
+			clone.ProxyURL = &u
+			if err := persistAccountExec(tx, clone); err != nil {
+				return ProxyProfile{}, err
+			}
+			affected = append(affected, acc)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return ProxyProfile{}, err
+	}
+	s.settings["proxy_profiles"] = raw
+	s.publishSettings()
+	for _, acc := range affected {
+		u := newURL
+		acc.ProxyURL = &u
+	}
+	return profiles[target], nil
 }
 
 // UpdateProxyProfile 更新代理线路；同步指派了该线路的账号。

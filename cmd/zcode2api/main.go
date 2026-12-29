@@ -29,6 +29,8 @@ import (
 	"zcode2api/internal/openai"
 	"zcode2api/internal/quota"
 	"zcode2api/internal/store"
+	"zcode2api/internal/vpngate"
+	"zcode2api/internal/warp"
 	"zcode2api/internal/web"
 )
 
@@ -72,7 +74,19 @@ func serve() error {
 	engine.OnQuotaRefresh = func(acc *model.Account) { _ = qs.FetchQuota(acc) }
 	gw := gateway.Handler{Engine: engine, Auth: authSvc}
 	gw.Register(mux)
-	adminapi.New(st, authSvc, cm, qs).Register(mux)
+	// VPN Gate 出口：同時提供直接出口與 WARP 指定國家的前置通道。
+	vpnGateMgr := vpngate.NewManager(st)
+	vpnGateMgr.StartAll()
+	defer vpnGateMgr.Close()
+
+	warpMgr := warp.NewManager(st)
+	warpMgr.HelperFactory = vpnGateMgr.HelperFactory
+	warpMgr.StartAll()
+	defer warpMgr.Close()
+	admin := adminapi.New(st, authSvc, cm, qs)
+	admin.Warp = warpMgr
+	admin.VPNGate = vpnGateMgr
+	admin.Register(mux)
 
 	// OpenAI 兼容层：/v1/chat/completions 复用同一引擎（M4）
 	openai.New(engine, authSvc).Register(mux)

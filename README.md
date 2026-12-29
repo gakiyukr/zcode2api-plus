@@ -116,6 +116,39 @@ sudo ./deploy/manage.sh docker-install         # Docker（未驗證）
 支持 `http(s)://`（CONNECT）與 `socks4://`、`socks5://`、`socks5h://`（socks5h
 由代理解析域名）。代理無效時回退直連並記錄 `last_error`。
 
+## 內建 WARP 出口
+
+後台「代理設定」頁可新增 **Cloudflare WARP** 出口，程式直接向 Cloudflare 註冊免費
+WARP 帳號並建立 MASQUE 隧道，以本機 `127.0.0.1` SOCKS5 代理提供給帳號池使用
+（不需安裝外部客戶端或設定系統網卡）。
+
+- 可選指定出口國家：內建 IPv6 輔助端點支援 `us` / `de` / `fi` / `nl` / `gb` / `my`，
+  需主機具備 IPv6；也可填寫自訂 IPv6 輔助端點搭配任意國家代碼。
+  指定國家會先經輔助端點建立 WARP 工作階段，再把同一條 QUIC 連線遷移到官方端點並核對
+  Cloudflare trace 的出口國家。
+- 未指定國家時使用 WARP 預設出口（依主機網路位置由 Cloudflare 分配）。
+- WARP 憑證只保存在服務端資料庫，後台 API 回應一律遮蔽；刪除線路時隧道停止，
+  已指派帳號自動改回直連。
+
+## 內建 VPN Gate 出口
+
+後台「代理設定」頁也可新增 **VPN Gate** 出口（`vpngate.net` 公開志工節點），
+程式從公開清單挑選相容的 OpenVPN 節點，以使用者態 netstack 建立隧道，不依賴系統
+`openvpn` 或 TUN 權限。支援兩種用途：
+
+1. **直接出口**：VPN Gate 隧道直接作為帳號出口（本機 SOCKS5），流量由該志工節點出去。
+2. **WARP 前置通道**：WARP 指定出口國家時可選「VPN Gate 節點」作為前置通道——先在目標
+   國家的 VPN Gate 節點上建立 OpenVPN 隧道，再經該隧道建立 WARP 工作階段（Cloudflare
+   依此分配該國出口），最後把 WARP 連線遷移回本機直連並釋放 VPN Gate 隧道。
+
+- 可在建立時指定國家代碼（例如 `JP`、`KR`、`US`）或指定節點 IP／主機名稱；留空則依
+  清單延遲自動挑選，連線失敗會輪替下一個節點。後台 `GET /admin/api/proxies/countries`
+  可查詢目前各國可用節點數與最低延遲。
+- 內建 OpenVPN 用戶端為倉庫內 `third_party/minivpn`（GPL-3.0，已修補中繼憑證驗證與
+  P_DATA_V1 封包框架），僅支援無 `tls-auth`／`tls-crypt` 且密碼為 minivpn 支援清單的
+  節點；清單解析時會自動過濾不相容節點。
+- 志工節點由第三方維運，隨時可能下線或限速；如自動挑選不穩，建議在後台指定一個可用節點。
+
 ## 套餐自動領取
 
 JWT 賬號入池（批量添加 / OAuth / CLI login）後自動：激活事件上報 →
