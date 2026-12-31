@@ -89,6 +89,25 @@ export interface StatusResponse {
   quota_pool: Record<string, number>
 }
 
+export interface SystemResponse {
+  version: string
+  commit: string
+  go_version: string
+  os: string
+  arch: string
+  data_dir: string
+  db_path: string
+  db_size: number
+  base_url: string
+  executable: string
+  started_at: string
+  uptime_seconds: number
+  pid: number
+  num_cpu: number
+  goroutines: number
+  memory_alloc: number
+}
+
 export interface SettingsResponse {
   admin_key: string
   gateway_key: string

@@ -1,6 +1,7 @@
 /* 後台導覽定義：總覽（儀表板，含原用量分析內容）／營運／設定三分組 */
 import {
   LayoutDashboard,
+  Server,
   Settings,
   ShieldCheck,
   SlidersHorizontal,
@@ -21,6 +22,7 @@ export const NAV_ITEMS: NavItem[] = [
   { href: '/admin/proxies', label: '代理設定', group: '營運', icon: SlidersHorizontal },
   { href: '/admin/captcha', label: '驗證中心', group: '營運', icon: ShieldCheck },
   { href: '/admin/settings', label: '系統設定', group: '設定', icon: Settings },
+  { href: '/admin/system', label: '系統', group: '設定', icon: Server },
 ]
 
 export const NAV_GROUPS = ['總覽', '營運', '設定'] as const

@@ -44,6 +44,7 @@ func (h *Handler) Register(mux *http.ServeMux) {
 		}
 	}
 	mux.HandleFunc("GET /admin/api/verify", guard(h.handleVerify))
+	mux.HandleFunc("GET /admin/api/system", guard(h.handleSystem))
 	mux.HandleFunc("GET /admin/api/accounts", guard(h.handleListAccounts))
 	mux.HandleFunc("POST /admin/api/accounts", guard(h.handleAddAccounts))
 	mux.HandleFunc("DELETE /admin/api/accounts", guard(h.handleDeleteAccounts))
