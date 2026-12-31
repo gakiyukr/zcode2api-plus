@@ -627,6 +627,61 @@ func TestSettingsFlow(t *testing.T) {
 	}
 }
 
+func TestClaimSettings(t *testing.T) {
+	mux, st, _ := setup(t)
+
+	code, body := do(t, mux, st, http.MethodGet, "/admin/api/settings", nil)
+	if code != http.StatusOK {
+		t.Fatalf("读取设置失败: %d %v", code, body)
+	}
+	if _, ok := body["claim_auto_enabled"].(bool); !ok {
+		t.Fatalf("claim_auto_enabled 应为布尔: %v", body["claim_auto_enabled"])
+	}
+	if num(t, body["claim_refresh_interval"]) < 60 {
+		t.Fatalf("claim_refresh_interval 应为秒数: %v", body["claim_refresh_interval"])
+	}
+
+	for _, c := range []struct {
+		body map[string]any
+		msg  string
+	}{
+		{map[string]any{"claim_refresh_interval": 30}, "檢查間隔必須是至少 60 秒的整數"},
+		{map[string]any{"claim_auto_enabled": "maybe"}, "自動領取開關必須是布林值"},
+	} {
+		code, body := do(t, mux, st, http.MethodPut, "/admin/api/settings", c.body)
+		if code != http.StatusBadRequest || str(t, body["detail"]) != c.msg {
+			t.Fatalf("应 400/%s: %d %v", c.msg, code, body)
+		}
+	}
+
+	code, body = do(t, mux, st, http.MethodPut, "/admin/api/settings", map[string]any{
+		"claim_auto_enabled":     false,
+		"claim_refresh_interval": 900,
+	})
+	if code != http.StatusOK || body["ok"] != true {
+		t.Fatalf("更新活动领取设置应成功: %d %v", code, body)
+	}
+	_, body = do(t, mux, st, http.MethodGet, "/admin/api/settings", nil)
+	if body["claim_auto_enabled"] != false || num(t, body["claim_refresh_interval"]) != 900 {
+		t.Fatalf("活动领取设置未生效: %v", body)
+	}
+	if st.ClaimAutoEnabled() || st.ClaimRefreshInterval() != 900 {
+		t.Fatalf("Store 读取不符: auto=%v interval=%d", st.ClaimAutoEnabled(), st.ClaimRefreshInterval())
+	}
+
+	// 同批有非法值時不得部分落库
+	code, _ = do(t, mux, st, http.MethodPut, "/admin/api/settings", map[string]any{
+		"claim_auto_enabled":     true,
+		"claim_refresh_interval": 10,
+	})
+	if code != http.StatusBadRequest {
+		t.Fatalf("非法间隔应 400: %d", code)
+	}
+	if st.ClaimAutoEnabled() || st.ClaimRefreshInterval() != 900 {
+		t.Fatalf("非法请求不应改动设置: auto=%v interval=%d", st.ClaimAutoEnabled(), st.ClaimRefreshInterval())
+	}
+}
+
 func TestMonitorAndUsage(t *testing.T) {
 	mux, st, billing := setup(t)
 	// 無可用額度會轉為 exhausted，此處為 JWT 帳號提供有效餘額以維持 active 狀態供監控統計斷言

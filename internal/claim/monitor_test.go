@@ -1,9 +1,56 @@
 package claim
 
 import (
+	"path/filepath"
 	"testing"
 	"time"
+
+	"zcode2api/internal/config"
+	"zcode2api/internal/store"
 )
+
+func TestMonitorClaimSettingsAndNotify(t *testing.T) {
+	oldDB, oldData, oldInterval := config.DBPath, config.DataDir, config.ClaimRefreshInterval
+	config.DBPath = filepath.Join(t.TempDir(), "accounts.db")
+	config.DataDir = t.TempDir()
+	config.ClaimRefreshInterval = 1800
+	t.Cleanup(func() {
+		config.DBPath, config.DataDir, config.ClaimRefreshInterval = oldDB, oldData, oldInterval
+	})
+	st, err := store.New()
+	if err != nil {
+		t.Fatalf("打开存储失败: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	mon := NewMonitor(st, nil, nil)
+	if enabled, delay := mon.claimSettings(); !enabled || delay != 30*time.Minute {
+		t.Fatalf("默认应启用且 30 分钟: enabled=%v delay=%s", enabled, delay)
+	}
+	if err := st.SetSetting("claim_auto_enabled", "0"); err != nil {
+		t.Fatal(err)
+	}
+	if enabled, _ := mon.claimSettings(); enabled {
+		t.Fatal("关闭后 claimSettings 应返回 disabled")
+	}
+	if err := st.SetSetting("claim_auto_enabled", "1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetSetting("claim_refresh_interval", "300"); err != nil {
+		t.Fatal(err)
+	}
+	if enabled, delay := mon.claimSettings(); !enabled || delay != 5*time.Minute {
+		t.Fatalf("间隔应为 5 分钟: enabled=%v delay=%s", enabled, delay)
+	}
+
+	mon.NotifySettingsChanged()
+	select {
+	case <-mon.wake:
+	default:
+		t.Fatal("NotifySettingsChanged 应唤醒循环")
+	}
+	mon.NotifySettingsChanged() // 缓冲已空，第二次也不应阻塞
+}
 
 func TestMonitor_StopBeforeStart(t *testing.T) {
 	mon := NewMonitor(nil, nil, nil)

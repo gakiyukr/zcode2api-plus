@@ -72,7 +72,10 @@ func serve() error {
 	engine.OnQuotaRefresh = func(acc *model.Account) { _ = qs.FetchQuota(acc) }
 	gw := gateway.Handler{Engine: engine, Auth: authSvc}
 	gw.Register(mux)
-	adminapi.New(st, authSvc, cm, qs).Register(mux)
+	claimMon := claim.NewMonitor(st, cm, qs)
+	adminHandler := adminapi.New(st, authSvc, cm, qs)
+	adminHandler.ClaimMonitor = claimMon
+	adminHandler.Register(mux)
 
 	// OpenAI 兼容层：/v1/chat/completions 复用同一引擎（M4）
 	openai.New(engine, authSvc).Register(mux)
@@ -97,12 +100,10 @@ func serve() error {
 	mon.Start()
 	defer mon.Stop()
 
-	// 背景活動套餐補領：預設每 30 分鐘輪詢一次（ZCODE_CLAIM_REFRESH_INTERVAL=0 可關閉）
-	if config.ClaimRefreshInterval > 0 {
-		claimMon := claim.NewMonitor(st, cm, qs)
-		claimMon.Start()
-		defer claimMon.Stop()
-	}
+	// 背景活動套餐補領：開關與間隔由後台「系統設定 → 活動領取」控制
+	// （預設跟隨 ZCODE_CLAIM_REFRESH_INTERVAL，未設定時每 30 分鐘一次）。
+	claimMon.Start()
+	defer claimMon.Stop()
 
 	// 匿名出口巡檢：提前隔離被 WAF 封鎖或 alicdn 路由劣化的代理出口。
 	if config.EgressProbeInterval > 0 {

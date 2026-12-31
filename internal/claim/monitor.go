@@ -139,6 +139,7 @@ type Monitor struct {
 
 	stop       chan struct{}
 	done       chan struct{}
+	wake       chan struct{}
 	start      sync.Once
 	started    atomic.Bool
 	stopCtx    context.Context
@@ -159,9 +160,39 @@ func NewMonitor(st *store.Store, cm *captcha.Manager, qs *quota.Service) *Monito
 		nowFn:      time.Now,
 		stop:       make(chan struct{}),
 		done:       make(chan struct{}),
+		wake:       make(chan struct{}, 1),
 		stopCtx:    ctx,
 		stopCancel: cancel,
 	}
+}
+
+// NotifySettingsChanged 喚醒背景迴圈重新讀取自動領取開關與檢查間隔（設定頁修改後呼叫）。
+func (m *Monitor) NotifySettingsChanged() {
+	if m == nil || m.wake == nil {
+		return
+	}
+	select {
+	case m.wake <- struct{}{}:
+	default:
+	}
+}
+
+// claimSettings 讀取目前生效的自動領取設定；Store 為 nil 時退回環境變數預設。
+func (m *Monitor) claimSettings() (bool, time.Duration) {
+	if m.Store != nil {
+		if !m.Store.ClaimAutoEnabled() {
+			return false, 0
+		}
+		interval := m.Store.ClaimRefreshInterval()
+		if interval <= 0 {
+			return false, 0
+		}
+		return true, time.Duration(interval) * time.Second
+	}
+	if config.ClaimRefreshInterval <= 0 {
+		return false, 0
+	}
+	return true, time.Duration(config.ClaimRefreshInterval) * time.Second
 }
 
 // Start 啟動背景補領迴圈（冪等）。
@@ -400,31 +431,36 @@ func (m *Monitor) checkAccount(acc *model.Account, wakeExhausted bool) {
 
 func (m *Monitor) loop() {
 	defer close(m.done)
-	// 啟動後延遲 30 秒避讓服務初始化與首輪額度刷新
+	// 啟動後延遲 30 秒避讓服務初始化與首輪額度刷新；設定變更可提前喚醒
 	select {
 	case <-m.stop:
 		return
+	case <-m.wake:
 	case <-time.After(30 * time.Second):
 	}
 	for {
-		interval := config.ClaimRefreshInterval
-		if interval > 0 {
-			m.RunOnce()
-		}
-		wait := interval
-		if wait <= 0 {
-			wait = 1800
-		}
-		delay := time.Duration(wait) * time.Second
-		if interval > 0 {
-			// 睡到最近一次北京午夜，讓跨日喚醒不必等完整輪詢間隔。
-			if until := untilBeijingMidnight(m.now()); until > 0 && until < delay {
-				delay = until
+		enabled, delay := m.claimSettings()
+		if !enabled {
+			// 自動領取關閉：等待設定變更或停止；每小時保險重讀一次設定。
+			select {
+			case <-m.stop:
+				return
+			case <-m.wake:
+				continue
+			case <-time.After(time.Hour):
+				continue
 			}
+		}
+		m.RunOnce()
+		// 睡到最近一次北京午夜，讓跨日喚醒不必等完整輪詢間隔。
+		if until := untilBeijingMidnight(m.now()); until > 0 && until < delay {
+			delay = until
 		}
 		select {
 		case <-m.stop:
 			return
+		case <-m.wake:
+			continue
 		case <-time.After(delay):
 		}
 	}

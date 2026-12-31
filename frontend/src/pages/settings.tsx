@@ -8,13 +8,14 @@
  * 標籤下方而非輸入框下方，因為它解釋的是「這個欄位是什麼」而不是輸入格式。 */
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { KeyRound, Loader2, UserCheck } from 'lucide-react'
+import { Gift, KeyRound, Loader2, UserCheck } from 'lucide-react'
 import { toast } from 'sonner'
 import { Card, CardContent } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { adminKey } from '@/lib/admin-key'
 import { api, errMsg } from '@/lib/api'
@@ -30,6 +31,8 @@ export function SettingsPage() {
   const [adminKeyInput, setAdminKeyInput] = useState('')
   const [gatewayKey, setGatewayKey] = useState('')
   const [quotaInterval, setQuotaInterval] = useState('60')
+  const [claimAutoEnabled, setClaimAutoEnabled] = useState(true)
+  const [claimIntervalMin, setClaimIntervalMin] = useState('30')
   const [inviteCode, setInviteCode] = useState('')
   const [capInstance, setCapInstance] = useState('')
   const [capSiteKey, setCapSiteKey] = useState('')
@@ -44,6 +47,8 @@ export function SettingsPage() {
     setAdminKeyInput(data.admin_key || '')
     setGatewayKey(data.gateway_key || '')
     setQuotaInterval(String(data.quota_refresh_interval ?? 60))
+    setClaimAutoEnabled(data.claim_auto_enabled ?? true)
+    setClaimIntervalMin(String(Math.max(1, Math.round(Number(data.claim_refresh_interval ?? 1800) / 60) || 30)))
     setInviteCode(data.guest_invite_code || '')
     setCapInstance(data.cap_instance || '')
     setCapSiteKey(data.cap_site_key || '')
@@ -65,12 +70,19 @@ export function SettingsPage() {
       toast.error('刷新間隔必須是非負整數')
       return
     }
+    const claimMinutes = parseInt(claimIntervalMin, 10)
+    if (isNaN(claimMinutes) || claimMinutes < 1) {
+      toast.error('活動領取檢查間隔必須至少 1 分鐘')
+      return
+    }
     setSaving(true)
     try {
       await api('PUT', '/settings', {
         admin_key: adminKeyInput.trim(),
         gateway_key: gatewayKey.trim(),
         quota_refresh_interval: interval,
+        claim_auto_enabled: claimAutoEnabled,
+        claim_refresh_interval: claimMinutes * 60,
         guest_invite_code: inviteCode.trim(),
         cap_instance: capInstance.trim(),
         cap_site_key: capSiteKey.trim(),
@@ -93,6 +105,11 @@ export function SettingsPage() {
   const capEndpoint = capInstance.trim() && capSiteKey.trim()
     ? `${capInstance.trim().replace(/\/+$/, '')}/${capSiteKey.trim().replace(/^\/+|\/+$/g, '')}/siteverify`
     : ''
+  const claimMinutes = parseInt(claimIntervalMin, 10)
+  const claimIntervalOptions = [...new Set([
+    ...[5, 10, 15, 30, 60, 120],
+    ...(Number.isFinite(claimMinutes) && claimMinutes > 0 ? [claimMinutes] : []),
+  ])].sort((a, b) => a - b)
 
   return (
     <div className="mx-auto flex w-full max-w-4xl flex-col gap-6">
@@ -114,6 +131,10 @@ export function SettingsPage() {
             <TabsTrigger value="auth" className="flex-1">
               <KeyRound className="size-3.5" />
               鑑權
+            </TabsTrigger>
+            <TabsTrigger value="claim" className="flex-1">
+              <Gift className="size-3.5" />
+              活動領取
             </TabsTrigger>
             <TabsTrigger value="guest" className="flex-1">
               <UserCheck className="size-3.5" />
@@ -180,6 +201,47 @@ export function SettingsPage() {
                   <Checkbox checked={showKeys} onCheckedChange={(v) => setShowKeys(v === true)} />
                   顯示密鑰明文
                 </label>
+              </CardContent>
+            </Card>
+          </TabsContent>
+
+          {/* ── 活動領取 ── */}
+          <TabsContent value="claim" className="flex flex-col gap-5">
+            <Card>
+              <CardContent className="flex flex-col gap-5">
+                <SectionHead title="活動領取" desc="自動領取 ZCode 限時活動與套餐" />
+                <label className="flex w-fit cursor-pointer items-center gap-2 text-sm">
+                  <Checkbox
+                    checked={claimAutoEnabled}
+                    onCheckedChange={(v) => { setClaimAutoEnabled(v === true); setDirty(true) }}
+                  />
+                  啟用自動領取活動套餐
+                </label>
+                <p className="text-xs leading-relaxed text-muted-foreground">
+                  開啟後背景會定期合併 <Code>billing/preview</Code> 與 <Code>marketing/touch</Code>
+                  （限時活動橫幅）方案並自動領取；關閉後仍可在賬號池手動點「領取活動套餐」。修改後立即生效。
+                </p>
+                <Field
+                  id="set-claim-interval"
+                  label="檢查間隔"
+                  hint="背景自動檢查與補領的間隔；儲存後會立即喚醒背景循環套用新設定。"
+                >
+                  <Select
+                    value={claimIntervalMin}
+                    onValueChange={(v) => { setClaimIntervalMin(v); setDirty(true) }}
+                  >
+                    <SelectTrigger id="set-claim-interval" className="w-full">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {claimIntervalOptions.map((minutes) => (
+                        <SelectItem key={minutes} value={String(minutes)}>
+                          {minutes >= 60 && minutes % 60 === 0 ? `${minutes / 60} 小時` : `${minutes} 分鐘`}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </Field>
               </CardContent>
             </Card>
           </TabsContent>

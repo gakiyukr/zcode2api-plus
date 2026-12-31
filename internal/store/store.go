@@ -247,6 +247,20 @@ func (s *Store) load() error {
 	if _, ok := settings["quota_refresh_interval"]; !ok {
 		settings["quota_refresh_interval"] = strconv.Itoa(config.QuotaRefreshInterval)
 	}
+	if _, ok := settings["claim_auto_enabled"]; !ok {
+		if config.ClaimRefreshInterval > 0 {
+			settings["claim_auto_enabled"] = "1"
+		} else {
+			settings["claim_auto_enabled"] = "0"
+		}
+	}
+	if _, ok := settings["claim_refresh_interval"]; !ok {
+		interval := config.ClaimRefreshInterval
+		if interval <= 0 {
+			interval = 1800
+		}
+		settings["claim_refresh_interval"] = strconv.Itoa(interval)
+	}
 	s.settings = settings
 	s.publishSettings()
 
@@ -415,6 +429,42 @@ func (s *Store) GatewayKey() string {
 func (s *Store) FingerprintSalt(accountID string) string {
 	v, _ := s.GetSetting("fingerprint_salt:" + accountID)
 	return v
+}
+
+// ClaimAutoEnabled 是否啟用背景活動套餐自動補領；預設跟隨
+// ZCODE_CLAIM_REFRESH_INTERVAL（>0 啟用、0 停用），可在後台設定覆寫。
+func (s *Store) ClaimAutoEnabled() bool {
+	v, ok := s.GetSetting("claim_auto_enabled")
+	if !ok {
+		return config.ClaimRefreshInterval > 0
+	}
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return config.ClaimRefreshInterval > 0
+	}
+}
+
+// ClaimRefreshInterval 背景活動套餐檢查間隔（秒，非負；非法值回退預設 30 分鐘）。
+func (s *Store) ClaimRefreshInterval() int {
+	v, ok := s.GetSetting("claim_refresh_interval")
+	if !ok {
+		if config.ClaimRefreshInterval > 0 {
+			return config.ClaimRefreshInterval
+		}
+		return 1800
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil {
+		if config.ClaimRefreshInterval > 0 {
+			return config.ClaimRefreshInterval
+		}
+		return 1800
+	}
+	return max(0, n)
 }
 
 // QuotaRefreshInterval 额度刷新间隔（秒，非负；非法值回退默认）。

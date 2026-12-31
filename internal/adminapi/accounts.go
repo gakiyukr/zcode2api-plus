@@ -654,6 +654,8 @@ func (h *Handler) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 		"admin_key":              h.Store.AdminKey(),
 		"gateway_key":            h.Store.GatewayKey(),
 		"quota_refresh_interval": h.Store.QuotaRefreshInterval(),
+		"claim_auto_enabled":     h.Store.ClaimAutoEnabled(),
+		"claim_refresh_interval": h.Store.ClaimRefreshInterval(),
 		// 邀请码回显给管理员（后台已鉴权）；空值表示访客入口关闭
 		"guest_invite_code": h.Auth.InviteCode(),
 		// 人机验证配置；三项对应 Cap 后台给出的值，全空表示未启用
@@ -732,19 +734,70 @@ func (h *Handler) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		pending = append(pending, setting{"quota_refresh_interval", strconv.Itoa(max(0, interval))})
 	}
+	if v, ok := payload["claim_auto_enabled"]; ok {
+		enabled, valid := pyBool(v)
+		if !valid {
+			writeAPIError(w, errBadRequest("自動領取開關必須是布林值"))
+			return
+		}
+		value := "0"
+		if enabled {
+			value = "1"
+		}
+		pending = append(pending, setting{"claim_auto_enabled", value})
+	}
+	if v, ok := payload["claim_refresh_interval"]; ok {
+		interval, valid := pyInt(v)
+		if !valid || interval < 60 {
+			writeAPIError(w, errBadRequest("檢查間隔必須是至少 60 秒的整數"))
+			return
+		}
+		pending = append(pending, setting{"claim_refresh_interval", strconv.Itoa(interval)})
+	}
 
 	// 验证全部通过后才落库。单次写入仍可能在中途失败（磁盘满、DB 只读），
 	// 此时已写入的字段会生效——SetSetting 逐条提交，没有跨字段事务。这是
 	// 有意的取舍：把「验证」与「落库」分开已经消除了最主要的半套用来源
 	// （非法值导致的拒绝），而落库期故障本就无法靠重试整批来「撤销」。
 	// 失败时返回 500，管理员重试整批即可把剩下的字段补齐。
+	claimSettingsChanged := false
 	for _, kv := range pending {
 		if err := h.Store.SetSetting(kv.key, kv.value); err != nil {
 			writeError500(w, err)
 			return
 		}
+		if strings.HasPrefix(kv.key, "claim_") {
+			claimSettingsChanged = true
+		}
+	}
+	if claimSettingsChanged && h.ClaimMonitor != nil {
+		h.ClaimMonitor.NotifySettingsChanged()
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// pyBool 解析設定頁送來的布林值（JSON bool、0/1 數值或常見字串）。
+func pyBool(v any) (bool, bool) {
+	switch t := v.(type) {
+	case bool:
+		return t, true
+	case float64:
+		if t == 0 {
+			return false, true
+		}
+		if t == 1 {
+			return true, true
+		}
+		return false, false
+	case string:
+		switch strings.ToLower(strings.TrimSpace(t)) {
+		case "1", "true", "yes", "on":
+			return true, true
+		case "0", "false", "no", "off":
+			return false, true
+		}
+	}
+	return false, false
 }
 
 // pyInt 对应 Python int() 的宽松转换：float 截断、数字字符串解析、bool 转换；

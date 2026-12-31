@@ -12,6 +12,7 @@ import (
 
 	"zcode2api/internal/auth"
 	"zcode2api/internal/captcha"
+	"zcode2api/internal/claim"
 	"zcode2api/internal/model"
 	"zcode2api/internal/quota"
 	"zcode2api/internal/store"
@@ -25,6 +26,8 @@ type Handler struct {
 	Captcha   *captcha.Manager
 	Quota     *quota.Service
 	StartedAt time.Time
+	// ClaimMonitor 背景活動套餐補領監控；設定頁修改後用它即時喚醒重讀設定。
+	ClaimMonitor *claim.Monitor
 }
 
 // New 创建后台管理处理器（StartedAt 对齐 Python 版模块导入时刻 _STARTED_AT）。
