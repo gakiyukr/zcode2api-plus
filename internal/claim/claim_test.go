@@ -5,6 +5,7 @@ package claim
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -503,5 +504,82 @@ func TestActivationEventUsesAccountSKU(t *testing.T) {
 		body["device_os_category"] != sku.OsCategory ||
 		body["device_os_version"] != sku.OsVersion {
 		t.Fatalf("遥测未使用帳號 SKU: %v vs %+v", body, sku)
+	}
+}
+
+func TestClaimAllIncludesMarketingTouchActivity(t *testing.T) {
+	acc := newTestAccount(t)
+	var claimed []string
+	up := &fakeBilling{responses: map[string]func(upstreamCall) (int, string){
+		"/billing/preview": func(upstreamCall) (int, string) {
+			return 200, `{"code":0,"data":{"plans":[{"plan_id":"p-regular","name":"常駐方案","priority":5}]}}`
+		},
+		"/api/v1/marketing/touch": func(call upstreamCall) (int, string) {
+			if call.Headers.Get("X-ZCode-App-Version") == "" || call.Headers.Get("X-Device-Mid") == "" || call.Headers.Get("X-Client-Language") == "" {
+				t.Errorf("marketing/touch 缺少活動請求標頭: %v", call.Headers)
+			}
+			return 200, `{"code":0,"data":{"deliveries":[
+				{"banner":{"background":{"args":{"zcode_plan":{"name":"ZCODE NEW YEAR"}}},"buttons":[{"action":{"type":"claim_zcode_plan","args":{"plan_id":"p-newyear"}}}]}},
+				{"banner":{"background":{"args":{"zcode_plan":{"name":"ZCODE WEEKEND BUILD"}}},"buttons":[{"action":{"type":"claim_zcode_plan","args":{"plan_id":"p-weekend"}}}]}}
+			]}}`
+		},
+		"/billing/claim": func(call upstreamCall) (int, string) {
+			var body map[string]string
+			if err := json.Unmarshal(call.Body, &body); err != nil {
+				t.Fatalf("claim body 非 JSON: %v", err)
+			}
+			claimed = append(claimed, body["plan_id"])
+			if body["plan_id"] == "p-weekend" {
+				return 200, `{"code":1003,"msg":"target already exists"}`
+			}
+			return 200, `{"code":0}`
+		},
+	}}
+	svc := &Service{Captcha: newSolvedManager(t), Client: up, GetRetryDelays: []time.Duration{}}
+	outcomes := svc.ClaimAll(acc)
+	if len(claimed) != 3 {
+		t.Fatalf("應領取 preview + 兩個活動方案共 3 個，實際: %v", claimed)
+	}
+	if len(outcomes) != 3 {
+		t.Fatalf("應回傳 3 個 outcome: %v", outcomes)
+	}
+	byPlan := map[string]map[string]any{}
+	for _, o := range outcomes {
+		byPlan[o["plan_id"].(string)] = o
+	}
+	for _, id := range []string{"p-regular", "p-newyear", "p-weekend"} {
+		if byPlan[id] == nil || byPlan[id]["ok"] != true {
+			t.Fatalf("方案 %s 應成功: %v", id, outcomes)
+		}
+	}
+	if byPlan["p-newyear"]["plan_name"] != "ZCODE NEW YEAR" || byPlan["p-newyear"]["source"] != "marketing_touch" {
+		t.Fatalf("活動方案資訊不符: %v", byPlan["p-newyear"])
+	}
+	if byPlan["p-weekend"]["already_claimed"] != true {
+		t.Fatalf("1003 應標記為已領取: %v", byPlan["p-weekend"])
+	}
+}
+
+func TestClaimAllStopsOnRateLimit(t *testing.T) {
+	acc := newTestAccount(t)
+	claims := 0
+	up := &fakeBilling{responses: map[string]func(upstreamCall) (int, string){
+		"/billing/preview": func(upstreamCall) (int, string) {
+			return 200, `{"code":0,"data":{"plans":[
+				{"plan_id":"p1","name":"方案一","priority":2},
+				{"plan_id":"p2","name":"方案二","priority":1}]}}`
+		},
+		"/billing/claim": func(upstreamCall) (int, string) {
+			claims++
+			return 429, `{"code":3002,"msg":"请求过于频繁"}`
+		},
+	}}
+	svc := &Service{Captcha: newSolvedManager(t), Client: up, GetRetryDelays: []time.Duration{}}
+	outcomes := svc.ClaimAll(acc)
+	if claims != 1 || len(outcomes) != 1 {
+		t.Fatalf("限流後應停止剩餘方案: claims=%d outcomes=%v", claims, outcomes)
+	}
+	if ok, _ := outcomes[0]["ok"].(bool); ok {
+		t.Fatalf("限流應為失敗: %v", outcomes[0])
 	}
 }

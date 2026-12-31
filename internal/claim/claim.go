@@ -645,36 +645,85 @@ func (s *Service) AutoClaimAllPlans(acc *model.Account) []map[string]any {
 	if acc.Mode != "jwt" || acc.JWTToken == nil || *acc.JWTToken == "" {
 		return nil
 	}
-	outcomes := []map[string]any{}
-
 	if err := ReportActivationEvents(acc); err != "" {
 		web.Warn("claim", fmt.Sprintf("账号 %s 激活上报失败: %s", acc.Name, err))
 	}
+	return s.ClaimAll(acc)
+}
 
-	plans, err := s.PreviewPlans(acc)
+// ClaimAll 領取帳號目前所有可領套餐：合併 billing/preview 與 marketing/touch
+// （限時活動橫幅），按優先級逐一 claim；1003（已領過）視為完成，遇
+// 429/3002 限流立即停止剩餘方案。回傳每個 plan 的 outcome，供後台與自動領取共用。
+func (s *Service) ClaimAll(acc *model.Account) []map[string]any {
+	return s.ClaimAllContext(context.Background(), acc)
+}
+
+// ClaimAllContext 帶可取消 context 的 ClaimAll。
+func (s *Service) ClaimAllContext(ctx context.Context, acc *model.Account) []map[string]any {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if acc.Mode != "jwt" || acc.JWTToken == nil || *acc.JWTToken == "" {
+		return []map[string]any{{
+			"account_id": acc.ID, "account_name": acc.Name,
+			"ok": false, "message": "僅 Coding Plan (JWT) 賬號支持領取",
+		}}
+	}
+	plans, err := s.PreviewPlansContext(ctx, acc)
 	if err != nil {
-		var ce *ClaimError
-		if errors.As(err, &ce) {
-			web.Ok("claim", fmt.Sprintf("账号 %s 无可领套餐（%s）", acc.Name, err))
-		} else {
-			web.Warn("claim", fmt.Sprintf("账号 %s preview 异常: %v", acc.Name, err))
-		}
-		return outcomes
+		web.Warn("claim", fmt.Sprintf("账号 %s preview/touch 读取失败: %v", acc.Name, err))
+		return []map[string]any{{
+			"account_id": acc.ID, "account_name": acc.Name,
+			"ok": false, "message": err.Error(),
+		}}
 	}
 	if len(plans) == 0 {
-		web.Ok("claim", fmt.Sprintf("账号 %s 上游无投放套餐，跳过领取", acc.Name))
-		return outcomes
+		return []map[string]any{{
+			"account_id": acc.ID, "account_name": acc.Name,
+			"ok": false, "message": "沒有待領取的套餐",
+		}}
 	}
-
+	outcomes := make([]map[string]any, 0, len(plans))
 	for _, plan := range plans {
 		planID, _ := plan["plan_id"].(string)
-		result, err := s.Claim(acc, planID)
-		if err != nil {
+		if planID == "" {
+			continue
+		}
+		planName, _ := plan["name"].(string)
+		if planName == "" {
+			planName = planID
+		}
+		if ctx.Err() != nil {
 			outcomes = append(outcomes, map[string]any{
-				"account_id": acc.ID, "account_name": acc.Name,
-				"ok": false, "plan_id": planID, "message": err.Error(),
+				"account_id": acc.ID, "account_name": acc.Name, "ok": false,
+				"plan_id": planID, "plan_name": planName, "message": ctx.Err().Error(),
 			})
-			web.Warn("claim", fmt.Sprintf("账号 %s 自动领取 %s 失败: %v", acc.Name, planID, err))
+			break
+		}
+		result, err := s.ClaimContext(ctx, acc, planID)
+		if err != nil {
+			var ce *ClaimError
+			if errors.As(err, &ce) && ce.Code == 1003 {
+				outcomes = append(outcomes, map[string]any{
+					"account_id": acc.ID, "account_name": acc.Name, "ok": true,
+					"already_claimed": true, "plan_id": planID, "plan_name": planName,
+					"message": "該套餐已經領取過",
+				})
+				web.Ok("claim", fmt.Sprintf("账号 %s 套餐已领取过: %s", acc.Name, planName))
+				continue
+			}
+			outcome := map[string]any{
+				"account_id": acc.ID, "account_name": acc.Name, "ok": false,
+				"plan_id": planID, "plan_name": planName, "message": err.Error(),
+			}
+			if src, _ := plan["source"].(string); src != "" {
+				outcome["source"] = src
+			}
+			outcomes = append(outcomes, outcome)
+			web.Warn("claim", fmt.Sprintf("账号 %s 领取 %s 失败: %v", acc.Name, planName, err))
+			if errors.As(err, &ce) && (ce.Code == http.StatusTooManyRequests || ce.Code == 3002) {
+				break
+			}
 			continue
 		}
 		outcome := map[string]any{
@@ -683,13 +732,7 @@ func (s *Service) AutoClaimAllPlans(acc *model.Account) []map[string]any {
 		for k, v := range result {
 			outcome[k] = v
 		}
-		planName, _ := outcome["plan_name"].(string)
-		if planName == "" {
-			if name, _ := plan["name"].(string); name != "" {
-				planName = name
-			} else {
-				planName = planID
-			}
+		if pn, _ := outcome["plan_name"].(string); pn == "" {
 			outcome["plan_name"] = planName
 		}
 		if g, ok := outcome["grants"].([]any); !ok || len(g) == 0 {
@@ -697,8 +740,11 @@ func (s *Service) AutoClaimAllPlans(acc *model.Account) []map[string]any {
 				outcome["grants"] = pg
 			}
 		}
+		if src, _ := plan["source"].(string); src != "" {
+			outcome["source"] = src
+		}
 		outcomes = append(outcomes, outcome)
-		web.Ok("claim", fmt.Sprintf("账号 %s 自动领取成功: %s", acc.Name, planName))
+		web.Ok("claim", fmt.Sprintf("账号 %s 领取成功: %s", acc.Name, planName))
 	}
 	return outcomes
 }

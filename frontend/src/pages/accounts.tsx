@@ -487,11 +487,14 @@ export function AccountsPage() {
   /* ── 套餐領取 ── */
   const [claiming, setClaiming] = useState<Set<string>>(new Set())
 
-  function claimOutcomeToast(name: string, d: { outcomes: { ok: boolean; message?: string }[]; summary: { ok: number; fail: number } }) {
+  function claimOutcomeToast(name: string, d: { outcomes: { ok: boolean; already_claimed?: boolean; plan_name?: string; message?: string }[]; summary: { ok: number; fail: number } }) {
     for (const o of d.outcomes.filter((x) => !x.ok)) {
-      toast.warning(`${name} 領取失敗：${o.message ?? '未知原因'}`)
+      toast.warning(`${name}${o.plan_name ? ` · ${o.plan_name}` : ''} 領取失敗：${o.message ?? '未知原因'}`)
     }
-    toast.success(`${name} 套餐領取完成：成功 ${d.summary.ok}，失敗 ${d.summary.fail}`)
+    const claimed = d.outcomes.filter((x) => x.ok && !x.already_claimed && x.plan_name).map((x) => x.plan_name)
+    const already = d.outcomes.filter((x) => x.ok && x.already_claimed).length
+    const detail = claimed.length ? `（${claimed.join('、')}）` : already ? `（已領取過 ${already} 個）` : ''
+    toast.success(`${name} 套餐領取完成：成功 ${d.summary.ok}，失敗 ${d.summary.fail}${detail}`)
     invalidate()
   }
 
@@ -500,7 +503,7 @@ export function AccountsPage() {
     setClaiming((s) => new Set(s).add(a.id))
     toast.info(`${a.email || a.name || a.id} 正在領取套餐…`)
     try {
-      const d = await api<{ outcomes: { ok: boolean; message?: string }[]; summary: { ok: number; fail: number } }>(
+      const d = await api<{ outcomes: { ok: boolean; already_claimed?: boolean; plan_name?: string; message?: string }[]; summary: { ok: number; fail: number } }>(
         'POST', '/claim', { account_ids: [a.id] },
       )
       claimOutcomeToast(a.email || a.name || a.id, d)
@@ -522,9 +525,9 @@ export function AccountsPage() {
       onConfirm: async () => {
         toast.info('正在領取套餐…')
         try {
-          const d = await api<{ outcomes: { account_name?: string; ok: boolean; message?: string }[]; summary: { ok: number; fail: number } }>('POST', '/claim', {})
+          const d = await api<{ outcomes: { account_name?: string; ok: boolean; already_claimed?: boolean; plan_name?: string; message?: string }[]; summary: { ok: number; fail: number } }>('POST', '/claim', {})
           for (const o of d.outcomes.filter((x) => !x.ok)) {
-            toast.warning(`${o.account_name ?? ''} 領取失敗：${o.message ?? '未知原因'}`)
+            toast.warning(`${o.account_name ?? ''}${o.plan_name ? ` · ${o.plan_name}` : ''} 領取失敗：${o.message ?? '未知原因'}`)
           }
           toast.success(`套餐領取完成：成功 ${d.summary.ok}，失敗 ${d.summary.fail}`)
           invalidate()
@@ -609,7 +612,7 @@ export function AccountsPage() {
             <RefreshCw className={refreshingAll ? 'animate-spin' : undefined} /> 重新整理額度
           </Button>
           <Button variant="outline" size="sm" onClick={claimAll}>
-            <Gift /> 領取套餐
+            <Gift /> 領取活動套餐
           </Button>
           <Button
             variant={showArchived ? 'default' : 'outline'}

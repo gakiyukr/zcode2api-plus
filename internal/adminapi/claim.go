@@ -130,7 +130,7 @@ func (h *Handler) handleClaim(w http.ResponseWriter, r *http.Request) {
 	planID := strings.TrimSpace(strOf(payload["plan_id"]))
 
 	candidates := h.jwtAccounts(ids)
-	outcomes := make([]map[string]any, len(candidates))
+	outcomesByJob := make([][]map[string]any, len(candidates))
 
 	// 受控併發（上限 4 workers）+ 單號後間隔 400ms，避免大帳號池全量領取打爆出站代理池
 	type claimJob struct {
@@ -155,29 +155,44 @@ func (h *Handler) handleClaim(w http.ResponseWriter, r *http.Request) {
 			for job := range jobs {
 				acc := job.acc
 				if !acc.IsSelectable(time.Now()) && acc.Status == model.StatusCooling {
-					outcomes[job.idx] = map[string]any{
+					outcomesByJob[job.idx] = []map[string]any{{
 						"account_id": acc.ID, "account_name": acc.Name, "ok": false,
 						"message": "賬號冷卻中（風控/限流），已跳過領取",
-					}
+					}}
 					continue
 				}
 				svc := claim.NewService(h.Captcha)
-				result, err := svc.Claim(acc, planID)
-				if err != nil {
-					web.Warn("claim", "账号 "+acc.Name+" 领取失败: "+err.Error())
-					outcomes[job.idx] = map[string]any{
-						"account_id": acc.ID, "account_name": acc.Name,
-						"ok": false, "message": err.Error(),
+				if planID == "" {
+					results := svc.ClaimAllContext(r.Context(), acc)
+					outcomesByJob[job.idx] = results
+					for _, o := range results {
+						if ok, _ := o["ok"].(bool); ok {
+							if h.Quota != nil {
+								h.Quota.RefreshAccounts([]*model.Account{acc})
+							}
+							break
+						}
 					}
 				} else {
-					h.Quota.RefreshAccounts([]*model.Account{acc})
-					outcome := map[string]any{
-						"account_id": acc.ID, "account_name": acc.Name, "ok": true,
+					result, err := svc.ClaimContext(r.Context(), acc, planID)
+					if err != nil {
+						web.Warn("claim", "账号 "+acc.Name+" 领取失败: "+err.Error())
+						outcomesByJob[job.idx] = []map[string]any{{
+							"account_id": acc.ID, "account_name": acc.Name,
+							"ok": false, "message": err.Error(),
+						}}
+					} else {
+						if h.Quota != nil {
+							h.Quota.RefreshAccounts([]*model.Account{acc})
+						}
+						outcome := map[string]any{
+							"account_id": acc.ID, "account_name": acc.Name, "ok": true,
+						}
+						for k, v := range result {
+							outcome[k] = v
+						}
+						outcomesByJob[job.idx] = []map[string]any{outcome}
 					}
-					for k, v := range result {
-						outcome[k] = v
-					}
-					outcomes[job.idx] = outcome
 				}
 				// 多帳號全量領取時節流避讓出站代理
 				if len(candidates) > 1 {
@@ -187,6 +202,10 @@ func (h *Handler) handleClaim(w http.ResponseWriter, r *http.Request) {
 		}()
 	}
 	wg.Wait()
+	outcomes := []map[string]any{}
+	for _, list := range outcomesByJob {
+		outcomes = append(outcomes, list...)
+	}
 	ok := 0
 	for _, o := range outcomes {
 		if b, isBool := o["ok"].(bool); isBool && b {

@@ -116,11 +116,16 @@ sudo ./deploy/manage.sh docker-install         # Docker（未驗證）
 支持 `http(s)://`（CONNECT）與 `socks4://`、`socks5://`、`socks5h://`（socks5h
 由代理解析域名）。代理無效時回退直連並記錄 `last_error`。
 
-## 套餐自動領取
+## 套餐與限時活動自動領取
 
 JWT 賬號入池（批量添加 / OAuth / CLI login）後自動：激活事件上報 →
-`billing/preview` 按優先級逐個 `billing/claim`（驗證碼 3007 自動換碼重試一次）。
-後台賬號頁另有「領取套餐」按鈕（工具欄全量 + JWT 賬號行內單賬號）。
+合併 `billing/preview` 與 `marketing/touch`（ZCode 活動橫幅，例如 ZCODE NEW YEAR /
+WEEKEND BUILD 等限時活動）的可領方案，按優先級逐個 `billing/claim`；已領取過（1003）
+視為完成，驗證碼 3007 自動換碼重試一次，遇 429/3002 限流停止該賬號剩餘方案並退避。
+背景每 30 分鐘（`ZCODE_CLAIM_REFRESH_INTERVAL`）補檢一次，以北京自然日記錄已結算方案，
+讓當天稍後投放的新活動能自動補領。後台賬號頁另有「領取活動套餐」按鈕（工具欄全量 +
+JWT 賬號行內單賬號），一次領取該賬號所有可領方案；`GET /admin/api/claim/preview`
+可查看合併後的活動方案清單。
 
 ## 發佈與開發
 
