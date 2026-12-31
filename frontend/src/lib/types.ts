@@ -71,32 +71,6 @@ export interface ProxyProfile {
   name: string
   url: string
   enabled: boolean
-  /* 代理類型：省略或 url 為手動代理，warp 為內建 Cloudflare WARP，vpngate 為 VPN Gate */
-  kind?: string
-  warp?: {
-    country?: string
-    helper_kind?: string
-    helper?: string
-    listen?: string
-  } | null
-  vpngate?: {
-    country?: string
-    server?: string
-    listen?: string
-  } | null
-  /* WARP / VPN Gate 執行期狀態 */
-  status?: string
-  last_error?: string
-  server_ip?: string
-  exit_country?: string
-  exit_ip?: string
-}
-
-export interface VPNGateCountry {
-  code: string
-  name: string
-  servers: number
-  best_ping_ms: number
 }
 
 export interface AccountsResponse {

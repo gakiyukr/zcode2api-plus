@@ -16,78 +16,18 @@ import (
 
 	"zcode2api/internal/proxy"
 	"zcode2api/internal/store"
-	"zcode2api/internal/vpngate"
-	"zcode2api/internal/warp"
 )
 
 const probeUserAgent = "zcode2api-plus/2.0"
 
-// proxyProfileView 是回傳給後台的代理線路視圖：WARP 憑證已遮蔽，
-// 並附帶 WARP 隧道執行期狀態。
-type proxyProfileView struct {
-	store.ProxyProfile
-	Status      string `json:"status,omitempty"`
-	LastError   string `json:"last_error,omitempty"`
-	ServerIP    string `json:"server_ip,omitempty"`
-	ExitCountry string `json:"exit_country,omitempty"`
-	ExitIP      string `json:"exit_ip,omitempty"`
-}
-
-func (h *Handler) proxyView(p store.ProxyProfile) proxyProfileView {
-	redacted := p
-	if p.Warp != nil {
-		w := *p.Warp
-		w.PrivateKey = ""
-		w.AccessToken = ""
-		w.EndpointPubKey = ""
-		w.DeviceID = ""
-		w.EndpointV4 = ""
-		w.EndpointV6 = ""
-		w.IPv4 = ""
-		w.IPv6 = ""
-		redacted.Warp = &w
-	}
-	view := proxyProfileView{ProxyProfile: redacted}
-	if h.Warp != nil && p.Kind == "warp" {
-		st := h.Warp.Status(p.ID)
-		view.Status = st.State
-		view.LastError = st.LastError
-		view.ExitCountry = st.ExitCountry
-		view.ExitIP = st.ExitIP
-	}
-	if h.VPNGate != nil && p.Kind == "vpngate" {
-		st := h.VPNGate.Status(p.ID)
-		view.Status = st.State
-		view.LastError = st.LastError
-		view.ServerIP = st.ServerIP
-		view.ExitCountry = st.ExitCountry
-		view.ExitIP = st.ExitIP
-	}
-	return view
-}
-
 func (h *Handler) handleListProxies(w http.ResponseWriter, r *http.Request) {
-	profiles := h.Store.ListProxyProfiles()
-	views := make([]proxyProfileView, 0, len(profiles))
-	for _, p := range profiles {
-		views = append(views, h.proxyView(p))
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"profiles": views})
+	writeJSON(w, http.StatusOK, map[string]any{"profiles": h.Store.ListProxyProfiles()})
 }
 
 func (h *Handler) handleAddProxy(w http.ResponseWriter, r *http.Request) {
 	payload, apiErr := decodeBody(r)
 	if apiErr != nil {
 		writeAPIError(w, apiErr)
-		return
-	}
-	kind := strings.ToLower(strings.TrimSpace(strOf(firstTruthy(payload["kind"]))))
-	if kind == "warp" || payload["warp"] != nil {
-		h.handleAddWarpProxy(w, r, payload)
-		return
-	}
-	if kind == "vpngate" {
-		h.handleAddVPNGateProxy(w, r, payload)
 		return
 	}
 	profile, err := h.Store.AddProxyProfile(
@@ -99,34 +39,7 @@ func (h *Handler) handleAddProxy(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, errBadRequest(err.Error()))
 		return
 	}
-	writeJSON(w, http.StatusOK, h.proxyView(profile))
-}
-
-func (h *Handler) handleAddWarpProxy(w http.ResponseWriter, r *http.Request, payload map[string]any) {
-	if h.Warp == nil {
-		writeAPIError(w, &apiError{http.StatusServiceUnavailable, "WARP 模組未啟用"})
-		return
-	}
-	name := strOf(firstTruthy(payload["name"]))
-	country := strings.ToLower(strings.TrimSpace(strOf(firstTruthy(payload["country"]))))
-	helperKind := strings.ToLower(strings.TrimSpace(strOf(firstTruthy(payload["helper_kind"]))))
-	helper := strings.TrimSpace(strOf(firstTruthy(payload["helper"])))
-	profile, err := h.Warp.Create(r.Context(), name, country, helperKind, helper)
-	if err != nil {
-		status := http.StatusBadGateway
-		if errors.Is(err, warp.ErrInvalidConfig) ||
-			strings.Contains(err.Error(), "已存在") ||
-			strings.Contains(err.Error(), "不能為空") {
-			status = http.StatusBadRequest
-		}
-		var apiErr *warp.APIError
-		if errors.As(err, &apiErr) {
-			status = http.StatusBadGateway
-		}
-		writeAPIError(w, &apiError{status, err.Error()})
-		return
-	}
-	writeJSON(w, http.StatusOK, h.proxyView(profile))
+	writeJSON(w, http.StatusOK, profile)
 }
 
 func (h *Handler) handleUpdateProxy(w http.ResponseWriter, r *http.Request) {
@@ -135,78 +48,8 @@ func (h *Handler) handleUpdateProxy(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, apiErr)
 		return
 	}
-	profileID := r.PathValue("profile_id")
-	var existing *store.ProxyProfile
-	for _, p := range h.Store.ListProxyProfiles() {
-		if p.ID == profileID {
-			cp := p
-			existing = &cp
-			break
-		}
-	}
-	if existing != nil && existing.Kind == "warp" {
-		if h.Warp == nil {
-			writeAPIError(w, &apiError{http.StatusServiceUnavailable, "WARP 模組未啟用"})
-			return
-		}
-		country := strings.ToLower(strings.TrimSpace(strOf(firstTruthy(payload["country"]))))
-		if _, provided := payload["country"]; !provided && existing.Warp != nil {
-			country = existing.Warp.Country
-		}
-		helperKind := strings.ToLower(strings.TrimSpace(strOf(firstTruthy(payload["helper_kind"]))))
-		if _, provided := payload["helper_kind"]; !provided && existing.Warp != nil {
-			helperKind = existing.Warp.HelperKind
-		}
-		helper := strings.TrimSpace(strOf(firstTruthy(payload["helper"])))
-		if _, provided := payload["helper"]; !provided && existing.Warp != nil {
-			helper = existing.Warp.Helper
-		}
-		profile, err := h.Warp.Update(
-			profileID,
-			strOf(firstTruthy(payload["name"])),
-			country,
-			helperKind,
-			helper,
-			payloadEnabled(payload),
-		)
-		if err != nil {
-			status := http.StatusBadRequest
-			if errors.Is(err, store.ErrNotFound) {
-				status = http.StatusNotFound
-			}
-			writeAPIError(w, &apiError{status, err.Error()})
-			return
-		}
-		writeJSON(w, http.StatusOK, h.proxyView(profile))
-		return
-	}
-	if existing != nil && existing.Kind == "vpngate" {
-		if h.VPNGate == nil {
-			writeAPIError(w, &apiError{http.StatusServiceUnavailable, "VPN Gate 模組未啟用"})
-			return
-		}
-		country := strings.ToUpper(strings.TrimSpace(strOf(firstTruthy(payload["country"]))))
-		if _, provided := payload["country"]; !provided && existing.VPNGate != nil {
-			country = existing.VPNGate.Country
-		}
-		server := strings.TrimSpace(strOf(firstTruthy(payload["server"])))
-		if _, provided := payload["server"]; !provided && existing.VPNGate != nil {
-			server = existing.VPNGate.Server
-		}
-		profile, err := h.VPNGate.Update(profileID, strOf(firstTruthy(payload["name"])), country, server, payloadEnabled(payload))
-		if err != nil {
-			status := http.StatusBadRequest
-			if errors.Is(err, store.ErrNotFound) {
-				status = http.StatusNotFound
-			}
-			writeAPIError(w, &apiError{status, err.Error()})
-			return
-		}
-		writeJSON(w, http.StatusOK, h.proxyView(profile))
-		return
-	}
 	profile, err := h.Store.UpdateProxyProfile(
-		profileID,
+		r.PathValue("profile_id"),
 		strOf(firstTruthy(payload["name"])),
 		strOf(firstTruthy(payload["url"])),
 		payloadEnabled(payload),
@@ -219,28 +62,11 @@ func (h *Handler) handleUpdateProxy(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, errBadRequest(err.Error()))
 		return
 	}
-	writeJSON(w, http.StatusOK, h.proxyView(profile))
+	writeJSON(w, http.StatusOK, profile)
 }
 
 func (h *Handler) handleDeleteProxy(w http.ResponseWriter, r *http.Request) {
-	profileID := r.PathValue("profile_id")
-	isWarp, isVPNGate := false, false
-	for _, p := range h.Store.ListProxyProfiles() {
-		if p.ID == profileID {
-			isWarp, isVPNGate = p.Kind == "warp", p.Kind == "vpngate"
-			break
-		}
-	}
-	var ok bool
-	var err error
-	switch {
-	case isWarp && h.Warp != nil:
-		ok, err = h.Warp.Delete(profileID)
-	case isVPNGate && h.VPNGate != nil:
-		ok, err = h.VPNGate.Delete(profileID)
-	default:
-		ok, err = h.Store.DeleteProxyProfile(profileID)
-	}
+	ok, err := h.Store.DeleteProxyProfile(r.PathValue("profile_id"))
 	if err != nil {
 		writeError500(w, err)
 		return
@@ -489,41 +315,4 @@ func errorTypeName(err error) string {
 		name = name[i+1:]
 	}
 	return strings.TrimPrefix(name, "*")
-}
-
-// handleAddVPNGateProxy 建立 VPN Gate 直接出口。
-func (h *Handler) handleAddVPNGateProxy(w http.ResponseWriter, r *http.Request, payload map[string]any) {
-	if h.VPNGate == nil {
-		writeAPIError(w, &apiError{http.StatusServiceUnavailable, "VPN Gate 模組未啟用"})
-		return
-	}
-	name := strOf(firstTruthy(payload["name"]))
-	country := strings.ToUpper(strings.TrimSpace(strOf(firstTruthy(payload["country"]))))
-	server := strings.TrimSpace(strOf(firstTruthy(payload["server"])))
-	profile, err := h.VPNGate.Create(r.Context(), name, country, server)
-	if err != nil {
-		status := http.StatusBadGateway
-		if errors.Is(err, vpngate.ErrInvalidConfig) ||
-			strings.Contains(err.Error(), "已存在") ||
-			strings.Contains(err.Error(), "不能為空") {
-			status = http.StatusBadRequest
-		}
-		writeAPIError(w, &apiError{status, err.Error()})
-		return
-	}
-	writeJSON(w, http.StatusOK, h.proxyView(profile))
-}
-
-// handleVPNGateCountries 回傳 VPN Gate 相容節點的國家統計（供後台下拉選單）。
-func (h *Handler) handleVPNGateCountries(w http.ResponseWriter, r *http.Request) {
-	if h.VPNGate == nil {
-		writeAPIError(w, &apiError{http.StatusServiceUnavailable, "VPN Gate 模組未啟用"})
-		return
-	}
-	countries, err := h.VPNGate.Countries(r.Context())
-	if err != nil {
-		writeAPIError(w, &apiError{http.StatusBadGateway, err.Error()})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"countries": countries})
 }
