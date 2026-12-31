@@ -583,3 +583,60 @@ func TestClaimAllStopsOnRateLimit(t *testing.T) {
 		t.Fatalf("限流應為失敗: %v", outcomes[0])
 	}
 }
+
+func TestTouchAndClaimFallbackToDirectWhenProxyHasNoDelivery(t *testing.T) {
+	acc := newTestAccount(t)
+	acc.ID = "acc-proxy"
+	proxyURL := "socks5h://127.0.0.1:1080"
+	acc.ProxyURL = &proxyURL
+
+	var proxyTouch, directTouch, directClaim int
+	proxyClient := &fakeBilling{responses: map[string]func(upstreamCall) (int, string){
+		"/api/v1/marketing/touch": func(upstreamCall) (int, string) {
+			proxyTouch++
+			return http.StatusOK, `{"code":0,"data":{"deliveries":[]}}`
+		},
+	}}
+	directClient := &fakeBilling{responses: map[string]func(upstreamCall) (int, string){
+		"/billing/preview": func(upstreamCall) (int, string) {
+			return http.StatusOK, `{"code":0}`
+		},
+		"/api/v1/marketing/touch": func(upstreamCall) (int, string) {
+			directTouch++
+			return http.StatusOK, `{"code":0,"data":{"deliveries":[{"banner":{"background":{"args":{"zcode_plan":{"name":"ZCODE NEW YEAR"}}},"buttons":[{"action":{"type":"claim_zcode_plan","args":{"plan_id":"p-newyear"}}}]}}]}}`
+		},
+		"/billing/claim": func(upstreamCall) (int, string) {
+			directClaim++
+			return http.StatusOK, `{"code":0}`
+		},
+	}}
+	svc := &Service{
+		Captcha:        newSolvedManager(t),
+		GetRetryDelays: []time.Duration{},
+		proxyClient: func(string, time.Duration) (HTTPClient, error) {
+			return proxyClient, nil
+		},
+		directClient: directClient,
+	}
+
+	plans, err := svc.PreviewPlans(acc)
+	if err != nil {
+		t.Fatalf("PreviewPlans: %v", err)
+	}
+	if len(plans) != 1 || plans[0]["plan_id"] != "p-newyear" || plans[0]["name"] != "ZCODE NEW YEAR" {
+		t.Fatalf("plans = %#v, want direct fallback NEW YEAR plan", plans)
+	}
+	if proxyTouch != 1 || directTouch != 1 {
+		t.Fatalf("touch calls proxy=%d direct=%d, want 1/1", proxyTouch, directTouch)
+	}
+	if !svc.useDirect(acc.ID) {
+		t.Fatal("直連發現活動後應標記為使用直連領取")
+	}
+	res, err := svc.Claim(acc, "p-newyear")
+	if err != nil {
+		t.Fatalf("Claim: %v", err)
+	}
+	if res["plan_id"] != "p-newyear" || directClaim != 1 {
+		t.Fatalf("claim result=%#v directClaim=%d, want direct claim", res, directClaim)
+	}
+}

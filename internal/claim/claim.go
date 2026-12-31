@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -74,6 +75,13 @@ type Service struct {
 	Client HTTPClient
 	// GetRetryDelays 覆寫 GET 瞬態重試延遲（nil 使用預設 2/4/8/15s；測試可設空或短延遲）。
 	GetRetryDelays []time.Duration
+
+	// 活動／領取發現若經帳號代理拿不到投放（例如 WARP 出口被活動端點忽略），
+	// 改用直連重試；同一 Service 實例內以帳號記錄是否改用直連。
+	mu           sync.Mutex
+	direct       map[string]bool
+	directClient HTTPClient
+	proxyClient  func(proxyURL string, timeout time.Duration) (HTTPClient, error)
 }
 
 // HTTPClient 计费端点客户端抽象。
@@ -92,12 +100,54 @@ func (s *Service) clientFor(acc *model.Account) HTTPClient {
 		return s.Client
 	}
 	if acc != nil && acc.ProxyURL != nil && *acc.ProxyURL != "" {
-		if c, err := proxy.ClientFor(*acc.ProxyURL, 25*time.Second); err == nil {
+		proxyClient := func(raw string, timeout time.Duration) (HTTPClient, error) {
+			return proxy.ClientFor(raw, timeout)
+		}
+		if s.proxyClient != nil {
+			proxyClient = s.proxyClient
+		}
+		if c, err := proxyClient(*acc.ProxyURL, 25*time.Second); err == nil {
 			return c
 		}
 		web.Warn("claim", fmt.Sprintf("账号 %s 代理无效，回退直连", acc.Name))
 	}
+	return s.directClientFor()
+}
+
+func (s *Service) directClientFor() HTTPClient {
+	if s.directClient != nil {
+		return s.directClient
+	}
 	return defaultClient
+}
+
+func (s *Service) markDirect(accountID string, direct bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.direct == nil {
+		s.direct = map[string]bool{}
+	}
+	if direct {
+		s.direct[accountID] = true
+	} else {
+		delete(s.direct, accountID)
+	}
+}
+
+func (s *Service) useDirect(accountID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.direct[accountID]
+}
+
+func (s *Service) claimClientFor(acc *model.Account) HTTPClient {
+	if s.Client != nil {
+		return s.Client
+	}
+	if acc != nil && s.useDirect(acc.ID) {
+		return s.directClientFor()
+	}
+	return s.clientFor(acc)
 }
 
 // defaultClient 直连用的共享客户端（同 quota 包的理由：复用连接池，
@@ -177,6 +227,10 @@ func (s *Service) billingRequest(acc *model.Account, method, path string, header
 
 // billingRequestCtx 帶可取消 context 的計費／活動請求；重試退避期間支援立即中斷。
 func (s *Service) billingRequestCtx(ctx context.Context, acc *model.Account, method, path string, headers map[string]string, payload []byte) (map[string]any, error) {
+	return s.billingRequestWithClientCtx(ctx, acc, s.clientFor(acc), method, path, headers, payload)
+}
+
+func (s *Service) billingRequestWithClientCtx(ctx context.Context, acc *model.Account, client HTTPClient, method, path string, headers map[string]string, payload []byte) (map[string]any, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -192,7 +246,6 @@ func (s *Service) billingRequestCtx(ctx context.Context, acc *model.Account, met
 			delays = defaultGetRetryDelays
 		}
 	}
-	client := s.clientFor(acc)
 	var lastNetErr error
 	for attempt := 0; attempt <= len(delays); attempt++ {
 		if attempt > 0 {
@@ -417,12 +470,38 @@ func (s *Service) TouchPlans(acc *model.Account) ([]map[string]any, error) {
 }
 
 // TouchPlansContext 帶可取消 context 拉取 /api/v1/marketing/touch 活動套餐。
+// 若帳號設有代理但活動端點經代理無投放（例如 WARP 出口），改用直連再查一次。
 func (s *Service) TouchPlansContext(ctx context.Context, acc *model.Account) ([]map[string]any, error) {
+	plans, err := s.touchPlansWithClient(ctx, acc, s.clientFor(acc))
+	if err == nil && len(plans) > 0 {
+		s.markDirect(acc.ID, false)
+		return plans, nil
+	}
+	if s.Client != nil || acc == nil || acc.ProxyURL == nil || strings.TrimSpace(*acc.ProxyURL) == "" {
+		return plans, err
+	}
+	directPlans, directErr := s.touchPlansWithClient(ctx, acc, s.directClientFor())
+	if directErr == nil && len(directPlans) > 0 {
+		s.markDirect(acc.ID, true)
+		web.Warn("claim", fmt.Sprintf("账号 %s marketing/touch 经代理无投放，改用直连", acc.Name))
+		return directPlans, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if directErr != nil {
+		return plans, nil
+	}
+	s.markDirect(acc.ID, false)
+	return directPlans, nil
+}
+
+func (s *Service) touchPlansWithClient(ctx context.Context, acc *model.Account, client HTTPClient) ([]map[string]any, error) {
 	headers := authHeaders(acc)
 	headers["X-Client-Language"] = marketingLanguage(acc)
 	seq := touchSeq.Add(1) - 1
 	url := fmt.Sprintf("%s?seq=%d", MarketingTouchURL, seq)
-	body, err := s.billingRequestCtx(ctx, acc, http.MethodGet, url, headers, nil)
+	body, err := s.billingRequestWithClientCtx(ctx, acc, client, http.MethodGet, url, headers, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -542,8 +621,10 @@ func (s *Service) ClaimContext(ctx context.Context, acc *model.Account, planID s
 		}
 	}
 
+	claimClient := s.claimClientFor(acc)
+	directClaim := s.Client == nil && s.useDirect(acc.ID)
 	addrKey := "direct"
-	if acc.ProxyURL != nil && strings.TrimSpace(*acc.ProxyURL) != "" {
+	if !directClaim && acc.ProxyURL != nil && strings.TrimSpace(*acc.ProxyURL) != "" {
 		addrKey = strings.TrimSpace(*acc.ProxyURL)
 	}
 
@@ -560,7 +641,7 @@ func (s *Service) ClaimContext(ctx context.Context, acc *model.Account, planID s
 		}
 		headers := claimHeaders(acc, verifyParam, verifyRegion)
 		payload, _ := json.Marshal(map[string]string{"plan_id": planID})
-		body, err := s.billingRequestCtx(ctx, acc, http.MethodPost, "/billing/claim", headers, payload)
+		body, err := s.billingRequestWithClientCtx(ctx, acc, claimClient, http.MethodPost, "/billing/claim", headers, payload)
 		if err != nil {
 			return nil, err
 		}
