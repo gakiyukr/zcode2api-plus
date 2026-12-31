@@ -1,6 +1,7 @@
 package model
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"reflect"
 	"strings"
@@ -327,6 +328,29 @@ func TestAccumulateAndPublicView(t *testing.T) {
 	tokens := view["total_tokens"].(map[string]int)
 	if tokens["input"] != 0 || tokens["output"] != 0 {
 		t.Fatalf("重置后视图应为 0: %v", tokens)
+	}
+}
+
+func TestPublicViewZCodeUserID(t *testing.T) {
+	payload := base64.RawURLEncoding.EncodeToString([]byte(`{"user_id":"3c50f343-34a8-499c-9365-16b0602aaaa"}`))
+	jwt := "header." + payload + ".sig"
+	acc := &Account{ID: "acc-1", Name: "acc", Mode: "jwt", JWTToken: &jwt, Quota: map[string]map[string]any{}}
+	view := acc.PublicView(time.Now())
+	if got := view["zcode_user_id"]; got != "3c50f343-34a8-499c-9365-16b0602aaaa" {
+		t.Fatalf("zcode_user_id 應取自 JWT user_id: %v", got)
+	}
+
+	subPayload := base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"sub-fallback"}`))
+	subJWT := "h." + subPayload + ".s"
+	subAcc := &Account{ID: "acc-2", Mode: "jwt", JWTToken: &subJWT, Quota: map[string]map[string]any{}}
+	if got := subAcc.PublicView(time.Now())["zcode_user_id"]; got != "sub-fallback" {
+		t.Fatalf("zcode_user_id 應以 sub 兜底: %v", got)
+	}
+
+	apiKey := "sk-test"
+	keyAcc := &Account{ID: "acc-3", Mode: "apiKey", APIKey: &apiKey, Quota: map[string]map[string]any{}}
+	if got := keyAcc.PublicView(time.Now())["zcode_user_id"]; got != "" {
+		t.Fatalf("apiKey 帳號不應有 zcode_user_id: %v", got)
 	}
 }
 

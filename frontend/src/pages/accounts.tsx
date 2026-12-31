@@ -1090,19 +1090,30 @@ export function AccountsPage() {
 /* 賬號欄：截断显示邮箱，悬停出现复制按钮（复制完整邮箱），为右侧操作按钮腾空间 */
 function EmailCell({ account, onCopy }: { account: Account; onCopy: () => void }) {
   const label = account.email || account.name || '未命名帳號'
+  const parts: string[] = []
+  if (account.name && account.name !== label && account.name !== account.email) {
+    parts.push(`名稱：${account.name}`)
+  }
+  parts.push(`ID：${account.zcode_user_id || account.id}`)
+  const subtitle = parts.join(' · ')
   return (
-    <span className="group/email flex min-w-0 items-center gap-1">
-      <span className="max-w-44 truncate font-medium" title={label}>
-        {label}
+    <span className="flex min-w-0 flex-col">
+      <span className="group/email flex min-w-0 items-center gap-1">
+        <span className="max-w-44 truncate font-medium" title={label}>
+          {label}
+        </span>
+        <button
+          type="button"
+          onClick={onCopy}
+          title="複製"
+          className="shrink-0 rounded p-0.5 text-muted-foreground opacity-0 transition-opacity hover:text-foreground focus:opacity-100 group-hover/email:opacity-100"
+        >
+          <Copy className="size-3" />
+        </button>
       </span>
-      <button
-        type="button"
-        onClick={onCopy}
-        title="複製"
-        className="shrink-0 rounded p-0.5 text-muted-foreground opacity-0 transition-opacity hover:text-foreground focus:opacity-100 group-hover/email:opacity-100"
-      >
-        <Copy className="size-3" />
-      </button>
+      <span className="max-w-56 truncate text-[11px] leading-4 text-muted-foreground" title={subtitle}>
+        {subtitle}
+      </span>
     </span>
   )
 }

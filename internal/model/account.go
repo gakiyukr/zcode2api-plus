@@ -461,10 +461,15 @@ func (a *Account) PublicView(now time.Time) map[string]any {
 	if len(a.Plans) > 0 {
 		planSource = a.Plans
 	}
+	zcodeUserID := ""
+	if a.Mode == "jwt" && a.JWTToken != nil {
+		zcodeUserID = util.JWTUserID(*a.JWTToken)
+	}
 	return map[string]any{
 		"id":               a.ID,
 		"name":             a.Name,
 		"email":            a.Email,
+		"zcode_user_id":    zcodeUserID,
 		"provider":         a.Provider,
 		"mode":             a.Mode,
 		"token_masked":     masked,

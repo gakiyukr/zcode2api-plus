@@ -27,6 +27,7 @@ export interface Account {
   id: string
   name: string
   email: string | null
+  zcode_user_id?: string
   provider: string
   mode: 'jwt' | 'apiKey'
   token_masked: string

@@ -7,7 +7,6 @@ package claim
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -166,43 +165,7 @@ func ParsePlan(raw map[string]any) map[string]any {
 // JWTUserID JWT payload 的 user_id（官方客户端事件上报以 user_id 标识用户）。
 // user_id 优先，sub 兜底；解析失败回空串。
 func JWTUserID(jwtToken string) string {
-	parts := splitJWT(jwtToken)
-	if parts == "" {
-		return ""
-	}
-	var claims map[string]any
-	if err := json.Unmarshal([]byte(parts), &claims); err != nil {
-		return ""
-	}
-	for _, key := range []string{"user_id", "sub"} {
-		if s, ok := claims[key].(string); ok && s != "" {
-			return s
-		}
-	}
-	return ""
-}
-
-// splitJWT 解 base64url payload（第一、二个点之间）；无效返回空串。
-func splitJWT(token string) string {
-	first := strings.Index(token, ".")
-	if first < 0 {
-		return ""
-	}
-	second := strings.Index(token[first+1:], ".")
-	if second < 0 {
-		return ""
-	}
-	seg := token[first+1 : first+1+second]
-	if seg == "" {
-		return ""
-	}
-	if padded, err := base64.URLEncoding.DecodeString(seg); err == nil {
-		return string(padded)
-	}
-	if raw, err := base64.RawURLEncoding.DecodeString(seg); err == nil {
-		return string(raw)
-	}
-	return ""
+	return util.JWTUserID(jwtToken)
 }
 
 // billingRequest 統一計費／活動請求：網路錯誤／鑑權失敗統一轉 ClaimError。
