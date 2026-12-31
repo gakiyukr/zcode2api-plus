@@ -40,10 +40,12 @@ func ConvertResponse(payload map[string]any) map[string]any {
 }
 
 // messageToOpenAI 把 Anthropic message 内容转换为 OpenAI message：
-// text blocks 拼接为 content；tool_use → tool_calls（arguments 序列化为
-// JSON 字符串）。两者共存时 content 保留、tool_calls 并列。
+// text blocks 拼接为 content；thinking blocks 拼接为 reasoning_content
+// （OpenAI 兼容扩展，DeepSeek/OpenRouter 等客户端通用）；tool_use →
+// tool_calls（arguments 序列化为 JSON 字符串）。三者可共存。
 func messageToOpenAI(message map[string]any) (map[string]any, []any) {
 	texts := ""
+	reasoning := ""
 	var toolCalls []any
 	if rawBlocks, ok := message["content"].([]any); ok {
 		for _, raw := range rawBlocks {
@@ -55,6 +57,10 @@ func messageToOpenAI(message map[string]any) (map[string]any, []any) {
 			case "text":
 				t, _ := block["text"].(string)
 				texts += t
+			case "thinking":
+				if t, _ := block["thinking"].(string); t != "" {
+					reasoning += t
+				}
 			case "tool_use":
 				toolInput := block["input"]
 				if toolInput == nil {
@@ -77,6 +83,9 @@ func messageToOpenAI(message map[string]any) (map[string]any, []any) {
 	}
 
 	out := map[string]any{"role": "assistant"}
+	if reasoning != "" {
+		out["reasoning_content"] = reasoning
+	}
 	if texts != "" || len(toolCalls) == 0 {
 		if texts == "" && len(toolCalls) == 0 {
 			out["content"] = nil

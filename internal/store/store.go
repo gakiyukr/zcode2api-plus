@@ -441,6 +441,12 @@ func (s *Store) FingerprintSalt(accountID string) string {
 	return v
 }
 
+// DeviceMidOverride 返回帳號的 device_mid 覆蓋（meta 表可選鍵）；空字串表示使用派生值。
+func (s *Store) DeviceMidOverride(accountID string) string {
+	v, _ := s.GetSetting("device_mid:" + accountID)
+	return strings.TrimSpace(v)
+}
+
 // ClaimAutoEnabled 是否啟用背景活動套餐自動補領；預設跟隨
 // ZCODE_CLAIM_REFRESH_INTERVAL（>0 啟用、0 停用），可在後台設定覆寫。
 func (s *Store) ClaimAutoEnabled() bool {

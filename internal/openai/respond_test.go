@@ -75,6 +75,28 @@ func TestConvertResponseToolUse(t *testing.T) {
 	}
 }
 
+func TestConvertResponseForwardsThinking(t *testing.T) {
+	out := ConvertResponse(map[string]any{
+		"id": "msg_think", "model": "GLM-5.4", "stop_reason": "end_turn",
+		"usage": map[string]any{"input_tokens": 10, "output_tokens": 20},
+		"content": []any{
+			map[string]any{"type": "thinking", "thinking": "先想"},
+			map[string]any{"type": "thinking", "thinking": "再想"},
+			map[string]any{"type": "text", "text": "回答"},
+		},
+	})
+	if out == nil {
+		t.Fatal("转换不应为 nil")
+	}
+	msg := out["choices"].([]any)[0].(map[string]any)["message"].(map[string]any)
+	if msg["content"] != "回答" {
+		t.Fatalf("text block 应仍为 content: %v", msg)
+	}
+	if msg["reasoning_content"] != "先想再想" {
+		t.Fatalf("thinking blocks 应拼接为 reasoning_content: %v", msg)
+	}
+}
+
 func TestStopReasonMappings(t *testing.T) {
 	cases := map[string]string{
 		"end_turn":      "stop",
@@ -292,8 +314,8 @@ func TestStreamIncludeUsageAppendsChunk(t *testing.T) {
 	}
 }
 
-func TestStreamPingAndUnknownDropped(t *testing.T) {
-	// ping 与 thinking_delta 丢弃，不产生 chunk
+func TestStreamPingDroppedAndThinkingForwarded(t *testing.T) {
+	// ping 仍丢弃；thinking_delta 转成 reasoning_content 增量，不再静默丢弃。
 	feed := `event: message_start
 data: {"type":"message_start","message":{"id":"m","model":"GLM-5.3","usage":{}}}
 
@@ -310,15 +332,42 @@ event: message_stop
 data: {"type":"message_stop"}
 
 `
-	var n int
-	if err := reencodeSSE(strings.NewReader(feed), false, func(string) error {
-		n++
+	var calls int
+	var chunks []map[string]any
+	var last string
+	if err := reencodeSSE(strings.NewReader(feed), false, func(event string) error {
+		calls++
+		last = event
+		if event == "data: [DONE]\n\n" {
+			return nil
+		}
+		if !strings.HasPrefix(event, "data: ") {
+			t.Fatalf("chunk 应为 data: 行: %q", event)
+		}
+		var m map[string]any
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(event, "data: ")), &m); err != nil {
+			return err
+		}
+		chunks = append(chunks, m)
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if n != 3 { // 首 chunk + finish chunk + [DONE]
-		t.Fatalf("ping/thinking 应丢弃，实际 chunk 数 %d", n)
+	if calls != 4 { // 首 chunk + thinking chunk + finish chunk + [DONE]；ping 不产生 chunk
+		t.Fatalf("实际回调数 %d，应为 4（ping 丢弃、thinking 保留）", calls)
+	}
+	if last != "data: [DONE]\n\n" {
+		t.Fatalf("流应以 [DONE] 收尾: %q", last)
+	}
+	if len(chunks) != 3 {
+		t.Fatalf("数据 chunk 应为 3 个，实际 %d", len(chunks))
+	}
+	delta := chunks[1]["choices"].([]any)[0].(map[string]any)["delta"].(map[string]any)
+	if delta["reasoning_content"] != "嗯" {
+		t.Fatalf("thinking_delta 应转为 reasoning_content: %v", delta)
+	}
+	if _, ok := delta["content"]; ok {
+		t.Fatalf("thinking chunk 不应带 content: %v", delta)
 	}
 }
 

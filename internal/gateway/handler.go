@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"zcode2api/internal/auth"
@@ -62,7 +63,7 @@ func (h *Handler) handleMessages(w http.ResponseWriter, r *http.Request) {
 	if result.Delivered {
 		return
 	}
-	WriteJSON(w, result.Status, result.Body)
+	WriteJSONWithRetry(w, result.Status, result.Body, result.RetryAfter)
 }
 
 func (h *Handler) handleModels(w http.ResponseWriter, r *http.Request) {
@@ -124,6 +125,14 @@ func IncomingHeaders(r *http.Request) map[string]string {
 		out[k] = strings.Join(vs, ", ")
 	}
 	return out
+}
+
+// WriteJSONWithRetry 在 WriteJSON 前附加 Retry-After（秒）；retryAfter<=0 時不寫。
+func WriteJSONWithRetry(w http.ResponseWriter, status int, body any, retryAfter int) {
+	if retryAfter > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+	}
+	WriteJSON(w, status, body)
 }
 
 func WriteJSON(w http.ResponseWriter, status int, body any) {

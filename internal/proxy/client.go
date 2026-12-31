@@ -6,6 +6,7 @@ package proxy
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -17,6 +18,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"zcode2api/internal/config"
 )
 
 // 直连客户端的拨号参数（对齐 Python 默认语义：连接超时 30s）。
@@ -140,11 +143,15 @@ func SmartDialContext(ctx context.Context, network, addr string) (net.Conn, erro
 func buildTransport(normalized *string, responseHeaderTimeout time.Duration) (*http.Transport, error) {
 	t := &http.Transport{
 		DialContext:           SmartDialContext,
-		ForceAttemptHTTP2:     true,
+		ForceAttemptHTTP2:     config.UpstreamHTTP2,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: responseHeaderTimeout,
 		MaxIdleConnsPerHost:   8,
 		IdleConnTimeout:       90 * time.Second,
+	}
+	if !config.UpstreamHTTP2 {
+		// 空但非 nil 的 TLSNextProto 讓 net/http 不再協商 h2。
+		t.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
 	}
 	if normalized != nil {
 		u, err := url.Parse(*normalized)
@@ -178,7 +185,7 @@ func TransportForTimeout(raw string, responseHeaderTimeout time.Duration) (*http
 	if normalized != nil {
 		key = *normalized
 	}
-	key = fmt.Sprintf("%s\x00%d", key, responseHeaderTimeout)
+	key = fmt.Sprintf("%s\x00%d\x00%t", key, responseHeaderTimeout, config.UpstreamHTTP2)
 	transportMu.Lock()
 	defer transportMu.Unlock()
 	if t, ok := transportPrec[key]; ok {

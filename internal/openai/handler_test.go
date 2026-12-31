@@ -223,6 +223,46 @@ func TestChatCompletionsStream(t *testing.T) {
 	}
 }
 
+func TestChatCompletionsStreamThinking(t *testing.T) {
+	// 端到端：上游 thinking_delta 必须出现在 OpenAI chunk 的 reasoning_content，
+	// 否则客户端只看得到最终 text，按可见文字计速会把思考时间算进去。
+	f := newFixture(t)
+	f.respond = func(int) (int, string, string) {
+		return http.StatusOK, "text/event-stream",
+			"event: message_start\n" +
+				`data: {"type":"message_start","message":{"id":"msg_tk","model":"GLM-5.4","usage":{"input_tokens":4}}}` + "\n\n" +
+				"event: content_block_delta\n" +
+				`data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"思考"}}` + "\n\n" +
+				"event: content_block_delta\n" +
+				`data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"回答"}}` + "\n\n" +
+				"event: message_delta\n" +
+				`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}` + "\n\n" +
+				"event: message_stop\n" +
+				`data: {"type":"message_stop"}` + "\n\n"
+	}
+
+	req, _ := http.NewRequest(http.MethodPost, f.srv.URL+"/v1/chat/completions",
+		strings.NewReader(`{"model":"GLM-5.4","stream":true,
+			"messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer sk-test")
+	resp, err := f.srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	text := string(raw)
+	if !strings.Contains(text, `"reasoning_content":"思考"`) {
+		t.Fatalf("流式响应应含 reasoning_content 增量: %s", text)
+	}
+	if !strings.Contains(text, `"content":"回答"`) {
+		t.Fatalf("流式响应应含 text 增量: %s", text)
+	}
+	if !strings.HasSuffix(text, "data: [DONE]\n\n") {
+		t.Fatalf("流应以 [DONE] 收尾: %q", text)
+	}
+}
+
 func TestChatCompletionsToolCall(t *testing.T) {
 	// 工具调用：tools/tool_choice 转换 + tool_use → tool_calls
 	f := newFixture(t)

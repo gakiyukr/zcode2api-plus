@@ -250,13 +250,15 @@ meta(key TEXT PK, value TEXT)
 
 **响应转换（Anthropic → OpenAI）：**
 
-- 非流式：`choices[0].message` 中 text blocks 拼接为 `content`；`tool_use` →
+- 非流式：`choices[0].message` 中 text blocks 拼接为 `content`；`thinking` blocks 拼接为
+  `reasoning_content`（OpenAI 兼容扩展）；`tool_use` →
   `tool_calls[{id, type:"function", function:{name, arguments(JSON 字符串)}}]`；
   `stop_reason` 映射：`end_turn/stop_sequence→stop`、`max_tokens→length`、`tool_use→tool_calls`、
   `refusal→content_filter`；usage：`prompt_tokens = input + cache_read + cache_creation`、
   `completion_tokens = output`（cache 细节放 `prompt_tokens_details.cached_tokens`）；`id = "chatcmpl-<上游 id>"`。
 - 流式（**SSE 重编码，不是透传**）：`message_start` → 首个 chunk（`delta:{role:"assistant"}`）；
-  `content_block_delta`(text_delta) → `delta.content` 增量；`content_block_start`(tool_use) →
+  `content_block_delta`(text_delta) → `delta.content` 增量；`thinking_delta` →
+  `delta.reasoning_content` 增量；`content_block_start`(tool_use) →
   `tool_calls` delta（id/name）+ `input_json_delta` → `arguments` 增量；`message_delta` →
   `finish_reason` 终止 chunk；`message_stop` → `data: [DONE]`；`ping` 事件丢弃；
   `stream_options.include_usage` 时在终止前附 usage chunk。
@@ -271,6 +273,9 @@ meta(key TEXT PK, value TEXT)
   item；流式重编码为 `response.*` 事件序列（`response.output_text.delta` 等）。
 - **状态化划界**：无状态用法全支持（`store:false` + 每轮完整历史，Codex 默认即此）；
   带 `previous_response_id` 的请求 v1 返回明确 400；内存 LRU 回放列为后续可选增强，不阻塞。
+- 输出端 `thinking` blocks → `reasoning` output item（summary 文字）；流式发
+  `response.reasoning_summary_part.added` / `response.reasoning_summary_text.delta` 等事件，
+  reasoning item 排在 message item 之前。
 - 实现状态：M7 已完成（`internal/openai/responses.go` + `responses_stream.go`）。
 
 ### 5.9 套餐自动领取（Go 版增量，2026-09-10 新增）

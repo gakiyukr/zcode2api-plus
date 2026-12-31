@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"zcode2api/internal/util"
@@ -149,12 +150,39 @@ func (a *Account) Secret() string {
 	return derefString(a.APIKey)
 }
 
+var (
+	deviceMidResolverMu sync.RWMutex
+	deviceMidResolver   func(accountID string) string
+)
+
+// SetDeviceMidResolver 注入帳號級 device_mid 覆蓋（meta 表 device_mid:<id>）。
+// 與 fingerprint.SetSaltResolver 同模式：低層 model 不直接依賴 store。
+func SetDeviceMidResolver(fn func(accountID string) string) {
+	deviceMidResolverMu.Lock()
+	deviceMidResolver = fn
+	deviceMidResolverMu.Unlock()
+}
+
+func resolveDeviceMid(accountID string) string {
+	deviceMidResolverMu.RLock()
+	fn := deviceMidResolver
+	deviceMidResolverMu.RUnlock()
+	if fn == nil || strings.TrimSpace(accountID) == "" {
+		return ""
+	}
+	return strings.TrimSpace(fn(accountID))
+}
+
 // DeviceMid 返回帳號專屬的穩定裝置指紋（UUID v5）。
 // 以憑證為種子（空時退回帳號 ID），避免多帳號共用單一全域 device_mid 遭上游
-// 關聯風控，同時維持資料庫 schema 與舊版完全互通。
+// 關聯風控，同時維持資料庫 schema 與舊版完全互通。若透過
+// SetDeviceMidResolver 設定了帳號級覆蓋，覆蓋值優先。
 func (a *Account) DeviceMid() string {
 	if a == nil {
 		return ""
+	}
+	if mid := resolveDeviceMid(a.ID); mid != "" {
+		return mid
 	}
 	seed := strings.TrimSpace(a.Secret())
 	if seed == "" {

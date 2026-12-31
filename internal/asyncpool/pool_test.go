@@ -1383,6 +1383,90 @@ func TestConcurrencyRetryReleasesGateLeaseDuringSleep_AsyncPool(t *testing.T) {
 	}
 }
 
+func TestProcessTicket_BusyHoldBlocksStartPlan(t *testing.T) {
+	p, st, _, _ := newTestPool(t)
+	addJWTAccount(t, st, "hold-acc")
+	for range 5 {
+		p.BusyHold.RecordCap(time.Now().Round(0))
+	}
+	if !p.BusyHold.Held(time.Now().Round(0)) {
+		t.Fatal("5 次持續上限後 hold 應已啟動")
+	}
+	up := &scriptedUpstream{}
+	config.UpstreamZai = up.start(t).URL
+
+	tk := insertTicket(p, "ticket-busy-hold", map[string]any{
+		"model":    "GLM-5.3",
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	})
+	p.processTicket(context.Background(), "ticket-busy-hold")
+	events := drainEvents(tk)
+	if len(events) == 0 {
+		t.Fatal("應投遞 error 事件")
+	}
+	last := events[len(events)-1]
+	errObj, _ := last.Data.(map[string]any)["error"].(map[string]any)
+	if last.Type != "error" || errObj == nil || errObj["type"] != "rate_limit_error" {
+		t.Fatalf("hold 期間應投遞 rate_limit_error，實際: %+v", events)
+	}
+	if up.callCount() != 0 {
+		t.Fatalf("hold 期間不得呼叫上游，實際: %d", up.callCount())
+	}
+}
+
+func TestProcessTicket_BusyHoldArmsAfterSustainedCaps(t *testing.T) {
+	p, st, _, _ := newTestPool(t)
+	p.BusyRetryDelay = time.Millisecond
+	addJWTAccount(t, st, "hold-arm")
+	specs := make([]upstreamSpec, 0, 10)
+	for range 10 {
+		specs = append(specs, upstreamSpec{
+			status: http.StatusTooManyRequests,
+			body:   `{"code":3008,"msg":"concurrency limit"}`,
+		})
+	}
+	up := &scriptedUpstream{specs: specs}
+	config.UpstreamZai = up.start(t).URL
+
+	for i := range 4 {
+		id := fmt.Sprintf("ticket-hold-arm-%d", i)
+		tk := insertTicket(p, id, map[string]any{
+			"model":    "GLM-5.3",
+			"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+		})
+		p.processTicket(context.Background(), id)
+		events := drainEvents(tk)
+		if len(events) == 0 || events[len(events)-1].Type != "error" {
+			t.Fatalf("第 %d 張票應以 error 結束: %+v", i+1, events)
+		}
+		if p.BusyHold.Held(time.Now().Round(0)) {
+			t.Fatalf("第 %d 張票不應啟動 hold", i+1)
+		}
+	}
+	if up.callCount() != 8 {
+		t.Fatalf("前 4 張票應各呼叫上游 2 次（共 8），實際 %d", up.callCount())
+	}
+
+	id := "ticket-hold-arm-5"
+	tk := insertTicket(p, id, map[string]any{
+		"model":    "GLM-5.3",
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	})
+	p.processTicket(context.Background(), id)
+	events := drainEvents(tk)
+	last := events[len(events)-1]
+	errObj, _ := last.Data.(map[string]any)["error"].(map[string]any)
+	if last.Type != "error" || errObj == nil || errObj["type"] != "rate_limit_error" {
+		t.Fatalf("第 5 張票應觸發 hold 並投遞 rate_limit_error，實際: %+v", events)
+	}
+	if up.callCount() != 10 {
+		t.Fatalf("第 5 張票應在觸發 hold 的第 2 次呼叫後停止（共 10），實際 %d", up.callCount())
+	}
+	if !p.BusyHold.Held(time.Now().Round(0)) {
+		t.Fatal("第 5 張票後 hold 應已啟動")
+	}
+}
+
 func TestBare429CircuitBreakerProtectsPool_AsyncPool(t *testing.T) {
 	p, st, _, _ := newTestPool(t)
 	for i := range 4 {

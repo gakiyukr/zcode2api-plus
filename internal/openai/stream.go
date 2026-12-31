@@ -168,8 +168,17 @@ func (e *sseEncoder) onContentBlockDelta(payload map[string]any) error {
 			"function": map[string]any{"arguments": partial},
 		}}}
 		return e.emit(chunk(e.id, e.model, delta, nil))
+	case "thinking_delta":
+		// Anthropic 思考增量 → OpenAI 兼容擴展 reasoning_content。
+		// 不轉發時客戶端只看得到最終 text，按可見文字計速會把思考時間
+		// 算進去（GLM-5.4 effort=max 時特別明顯）。
+		text, _ := deltaObj["thinking"].(string)
+		if text == "" {
+			return nil
+		}
+		return e.emit(chunk(e.id, e.model, map[string]any{"reasoning_content": text}, nil))
 	default:
-		// thinking_delta 等未知增量忽略
+		// signature_delta 等未知增量忽略
 		return nil
 	}
 }

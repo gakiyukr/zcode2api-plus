@@ -10,7 +10,9 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"sync"
+	"sync/atomic"
 
+	"zcode2api/internal/config"
 	"zcode2api/internal/model"
 )
 
@@ -62,7 +64,37 @@ var (
 
 	cacheMu sync.RWMutex
 	cache   = map[[32]byte]SKU{}
+
+	hostMode atomic.Bool
 )
+
+// SetHostMode 切換宿主平台 SKU（A/B 實驗用，對齊 magpie 無 computer 時的行為）。
+// 切換時清空快取，讓後續 For 立即使用新檔案。
+func SetHostMode(on bool) {
+	hostMode.Store(on)
+	cacheMu.Lock()
+	cache = map[[32]byte]SKU{}
+	cacheMu.Unlock()
+}
+
+// HostSKU 回傳宿主平台的 SKU：平台、核心版本、語系與時區取自 config 的
+// 宿主探測值，不偽裝 Windows/macOS 桌面。
+func HostSKU() SKU {
+	osVersion := config.OsRelease()
+	if osVersion == "" {
+		osVersion = config.PlatformName()
+	}
+	return SKU{
+		Key:          "host-" + config.ClientPlatform(),
+		Platform:     config.ClientPlatform(),
+		PlatformName: config.PlatformName(),
+		OsCategory:   config.OsCategory(),
+		OsVersion:    osVersion,
+		Arch:         config.ArchName(),
+		Language:     config.ClientLanguage,
+		Timezone:     config.ClientTimezone,
+	}
+}
 
 // SetSaltResolver 注入 salt 来源（生产环境读取 meta 表的 fingerprint_salt:<id>）。
 // 注入时会清空缓存，使旋转立即生效。
@@ -78,6 +110,9 @@ func SetSaltResolver(fn func(accountID string) string) {
 // For 返回账号的稳定 SKU。种子为账号 ID + 凭据 + 可选 salt；同一账号跨请求
 // 恒定，不同账号按权重分布到 Windows/macOS 桌面组合。
 func For(acc *model.Account) SKU {
+	if hostMode.Load() {
+		return HostSKU()
+	}
 	if acc == nil {
 		return profiles[0].sku
 	}

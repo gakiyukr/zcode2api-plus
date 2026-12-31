@@ -197,6 +197,161 @@ func TestConvertResponsesResponseRejectsEmptyID(t *testing.T) {
 	}
 }
 
+func TestResponsesConvertResponseReasoning(t *testing.T) {
+	got := ConvertResponsesResponse(map[string]any{
+		"id": "msg_r", "model": "GLM-5.4", "stop_reason": "end_turn",
+		"usage": map[string]any{"input_tokens": 6, "output_tokens": 9},
+		"content": []any{
+			map[string]any{"type": "thinking", "thinking": "推理"},
+			map[string]any{"type": "text", "text": "答案"},
+		},
+	})
+	if got == nil {
+		t.Fatal("不应返回 nil")
+	}
+	output, _ := got["output"].([]any)
+	if len(output) != 2 {
+		t.Fatalf("应含 reasoning + message 两个 output item: %v", output)
+	}
+	reasoning := output[0].(map[string]any)
+	if reasoning["type"] != "reasoning" || reasoning["id"] != "rs_msg_r" {
+		t.Fatalf("reasoning item 形态不符: %v", reasoning)
+	}
+	summary := reasoning["summary"].([]any)[0].(map[string]any)
+	if summary["type"] != "summary_text" || summary["text"] != "推理" {
+		t.Fatalf("reasoning summary 不符: %v", summary)
+	}
+	msg := output[1].(map[string]any)
+	if msg["type"] != "message" {
+		t.Fatalf("第二项应为 message: %v", msg)
+	}
+	text := msg["content"].([]any)[0].(map[string]any)
+	if text["type"] != "output_text" || text["text"] != "答案" {
+		t.Fatalf("output_text 不符: %v", text)
+	}
+}
+
+func TestResponsesStreamReasoning(t *testing.T) {
+	upstream := strings.Join([]string{
+		`event: message_start`,
+		`data: {"type":"message_start","message":{"id":"m_r","model":"GLM-5.4","usage":{"input_tokens":4}}}`,
+		``,
+		`event: content_block_delta`,
+		`data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"思"}}`,
+		``,
+		`event: content_block_delta`,
+		`data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"考"}}`,
+		``,
+		`event: content_block_delta`,
+		`data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"答"}}`,
+		``,
+		`event: content_block_start`,
+		`data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"call_r","name":"f"}}`,
+		``,
+		`event: content_block_delta`,
+		`data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"a\":1}"}}`,
+		``,
+		`event: message_delta`,
+		`data: {"type":"message_delta","usage":{"output_tokens":5}}`,
+		``,
+		`event: message_stop`,
+		`data: {"type":"message_stop"}`,
+		``,
+	}, "\n")
+
+	var events []string
+	if err := reencodeResponsesSSE(strings.NewReader(upstream), func(ev string) error {
+		events = append(events, ev)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	names := make([]string, 0, len(events))
+	for _, ev := range events {
+		names = append(names, strings.TrimPrefix(strings.SplitN(ev, "\n", 2)[0], "event: "))
+	}
+	want := []string{
+		"response.created",
+		"response.output_item.added", // reasoning item（index 0）
+		"response.reasoning_summary_part.added",
+		"response.reasoning_summary_text.delta",
+		"response.reasoning_summary_text.delta",
+		"response.output_item.added", // message item（index 1）
+		"response.output_text.delta",
+		"response.output_item.added", // function_call item（index 2）
+		"response.function_call_arguments.delta",
+		"response.reasoning_summary_text.done",
+		"response.reasoning_summary_part.done",
+		"response.output_item.done", // reasoning
+		"response.output_item.done", // message
+		"response.output_item.done", // function_call
+		"response.completed",
+	}
+	if len(names) != len(want) {
+		t.Fatalf("事件序列不符: %v", names)
+	}
+	for i := range want {
+		if names[i] != want[i] {
+			t.Fatalf("第 %d 个事件应为 %s，得到 %s", i, want[i], names[i])
+		}
+	}
+
+	var added []map[string]any
+	var reasoningDelta string
+	var completed map[string]any
+	for _, ev := range events {
+		lines := strings.SplitN(ev, "\n", 2)
+		name := strings.TrimPrefix(lines[0], "event: ")
+		var obj map[string]any
+		if json.Unmarshal([]byte(strings.TrimPrefix(lines[1], "data: ")), &obj) != nil {
+			continue
+		}
+		switch name {
+		case "response.output_item.added":
+			added = append(added, obj)
+		case "response.reasoning_summary_text.delta":
+			reasoningDelta += stringOf(obj["delta"])
+		case "response.completed":
+			completed = obj
+		}
+	}
+	if reasoningDelta != "思考" {
+		t.Fatalf("reasoning_summary_text.delta 拼接不符: %q", reasoningDelta)
+	}
+	if len(added) != 3 {
+		t.Fatalf("应宣告 reasoning/message/function_call 三个 item: %v", added)
+	}
+	if added[0]["output_index"] != float64(0) || added[0]["item"].(map[string]any)["type"] != "reasoning" {
+		t.Fatalf("reasoning item 应在 index 0: %v", added[0])
+	}
+	if added[1]["output_index"] != float64(1) || added[1]["item"].(map[string]any)["type"] != "message" {
+		t.Fatalf("message item 应在 index 1: %v", added[1])
+	}
+	if added[2]["output_index"] != float64(2) || added[2]["item"].(map[string]any)["type"] != "function_call" {
+		t.Fatalf("function_call item 应在 index 2: %v", added[2])
+	}
+
+	resp := completed["response"].(map[string]any)
+	output := resp["output"].([]any)
+	if len(output) != 3 {
+		t.Fatalf("completed 应含 reasoning + message + function_call: %v", output)
+	}
+	if output[0].(map[string]any)["type"] != "reasoning" ||
+		output[1].(map[string]any)["type"] != "message" ||
+		output[2].(map[string]any)["type"] != "function_call" {
+		t.Fatalf("completed output 顺序不符: %v", output)
+	}
+	summary := output[0].(map[string]any)["summary"].([]any)[0].(map[string]any)
+	if summary["text"] != "思考" {
+		t.Fatalf("completed reasoning summary 不符: %v", summary)
+	}
+	fc := output[2].(map[string]any)
+	if fc["id"] != "fc_call_r" || fc["arguments"] != `{"a":1}` {
+		t.Fatalf("function_call 内容不符: %v", fc)
+	}
+}
+
 func TestResponsesStreamEvents(t *testing.T) {
 	upstream := strings.Join([]string{
 		`event: message_start`,

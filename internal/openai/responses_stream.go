@@ -33,6 +33,10 @@ type responsesEncoder struct {
 	// Codex 端只用 OutputItemAdded 设置 active_item，而 OutputTextDelta 在
 	// active_item 为空时走 error_or_panic（turn.rs），故文字增量前必须先宣告。
 	messageAnnounced bool
+	reasoningText    strings.Builder // 已收到的 thinking 文字（completed 时回填 reasoning item）
+	reasoningStarted bool
+	reasoningIndex   int   // reasoning item 的 output_index（未啟動時無效）
+	messageIndex     int   // message item 的 output_index；無 reasoning 時為 0
 	functionCalls    []any // 完整 function_call item（completed 时回填 output）
 	toolBlockMap     []int // 上游 content block index → functionCalls 陣列索引映射
 }
@@ -131,7 +135,7 @@ func (e *responsesEncoder) onContentBlockStart(payload map[string]any) error {
 		e.toolBlockMap[idx] = len(e.functionCalls) - 1
 	}
 	return e.emit("response.output_item.added", map[string]any{
-		"output_index": float64(len(e.functionCalls)), // message item 占 index 0
+		"output_index": float64(e.functionCallOutputIndex()),
 		"item":         item,
 	})
 }
@@ -184,9 +188,72 @@ func (e *responsesEncoder) onContentBlockDelta(payload map[string]any) error {
 			"item_id": itemID,
 			"delta":   partial,
 		})
+	case "thinking_delta":
+		text, _ := deltaObj["thinking"].(string)
+		if text == "" {
+			return nil
+		}
+		return e.onThinkingDelta(text)
 	default:
 		return nil
 	}
+}
+
+// onThinkingDelta 把 Anthropic thinking_delta 轉成 Responses 的 reasoning
+// item 與 reasoning_summary_text.delta 事件。Codex 只認 output_item.added
+// 之後的 reasoning 事件；reasoning item 排在 message 前（思考先於回答）。
+func (e *responsesEncoder) onThinkingDelta(text string) error {
+	itemID := "rs_" + e.respID
+	if !e.reasoningStarted {
+		e.reasoningStarted = true
+		if e.messageAnnounced {
+			// 少見：文字已先宣告 message；reasoning 排在 message 之後，
+			// 不覆寫已送出的 output_index。
+			e.reasoningIndex = 1
+			e.messageIndex = 0
+		} else {
+			e.reasoningIndex = 0
+			e.messageIndex = 1
+		}
+		if err := e.emit("response.output_item.added", map[string]any{
+			"output_index": float64(e.reasoningIndex),
+			"item": map[string]any{
+				"type":    "reasoning",
+				"id":      itemID,
+				"summary": []any{},
+			},
+		}); err != nil {
+			return err
+		}
+		if err := e.emit("response.reasoning_summary_part.added", map[string]any{
+			"item_id":       itemID,
+			"summary_index": float64(0),
+			"part":          map[string]any{"type": "summary_text", "text": ""},
+		}); err != nil {
+			return err
+		}
+	}
+	e.reasoningText.WriteString(text)
+	return e.emit("response.reasoning_summary_text.delta", map[string]any{
+		"item_id":       itemID,
+		"summary_index": float64(0),
+		"delta":         text,
+	})
+}
+
+// functionCallBase 回傳第一個 function_call 的 output_index：message 與
+// reasoning item 之後。沒有 reasoning 時 message=0，base=1（與舊行為一致）。
+func (e *responsesEncoder) functionCallBase() int {
+	base := e.messageIndex + 1
+	if e.reasoningStarted && e.reasoningIndex+1 > base {
+		base = e.reasoningIndex + 1
+	}
+	return base
+}
+
+// functionCallOutputIndex 回傳剛追加到 functionCalls 的 item 的 output_index。
+func (e *responsesEncoder) functionCallOutputIndex() int {
+	return e.functionCallBase() + len(e.functionCalls) - 1
 }
 
 func (e *responsesEncoder) onMessageStop() error {
@@ -212,28 +279,75 @@ func (e *responsesEncoder) onMessageStop() error {
 		}
 	}
 
+	// reasoning item（若上游有 thinking）：先補 reasoning_summary 收尾事件，
+	// 再依 output_index 順序送 output_item.done。
+	var reasoningItem map[string]any
+	if e.reasoningStarted {
+		itemID := "rs_" + e.respID
+		text := e.reasoningText.String()
+		reasoningItem = map[string]any{
+			"type": "reasoning",
+			"id":   itemID,
+			"summary": []any{map[string]any{
+				"type": "summary_text",
+				"text": text,
+			}},
+		}
+		if err := e.emit("response.reasoning_summary_text.done", map[string]any{
+			"item_id":       itemID,
+			"summary_index": float64(0),
+			"text":          text,
+		}); err != nil {
+			return err
+		}
+		if err := e.emit("response.reasoning_summary_part.done", map[string]any{
+			"item_id":       itemID,
+			"summary_index": float64(0),
+			"part":          map[string]any{"type": "summary_text", "text": text},
+		}); err != nil {
+			return err
+		}
+	}
+
 	// 每个 item 都要发 output_item.done：Codex 只在这个事件里排入工具任务并
 	// 设置 needs_follow_up（turn.rs 的 OutputItemDone 分支是唯一入口）。
 	// 缺了它，模型请求的工具永不执行，会话在第一次工具调用处中断。
 	if err := e.announceMessageItem(); err != nil {
 		return err
 	}
+	if e.reasoningStarted {
+		if err := e.emit("response.output_item.done", map[string]any{
+			"output_index": float64(e.reasoningIndex),
+			"item":         reasoningItem,
+		}); err != nil {
+			return err
+		}
+	}
 	if err := e.emit("response.output_item.done", map[string]any{
-		"output_index": float64(0),
+		"output_index": float64(e.messageIndex),
 		"item":         messageItem,
 	}); err != nil {
 		return err
 	}
 	for i, raw := range e.functionCalls {
 		if err := e.emit("response.output_item.done", map[string]any{
-			"output_index": float64(i + 1), // message item 占 index 0
+			"output_index": float64(e.functionCallBase() + i),
 			"item":         raw,
 		}); err != nil {
 			return err
 		}
 	}
 
-	output := append([]any{messageItem}, e.functionCalls...)
+	output := make([]any, 0, len(e.functionCalls)+2)
+	if e.reasoningStarted && e.reasoningIndex < e.messageIndex {
+		output = append(output, reasoningItem, messageItem)
+	} else {
+		output = append(output, messageItem)
+		if e.reasoningStarted {
+			output = append(output, reasoningItem)
+		}
+	}
+	output = append(output, e.functionCalls...)
 	return e.emit("response.completed", map[string]any{
 		"response": e.responseEnvelope("completed", output),
 	})
@@ -247,7 +361,7 @@ func (e *responsesEncoder) announceMessageItem() error {
 	}
 	e.messageAnnounced = true
 	return e.emit("response.output_item.added", map[string]any{
-		"output_index": float64(0),
+		"output_index": float64(e.messageIndex),
 		"item": map[string]any{
 			"type":    "message",
 			"id":      "msg_" + e.respID,

@@ -184,7 +184,7 @@ func BuildRequestForCredential(acc *model.Account, credentialMode, verifyParam, 
 // DressSystem 按 ZCode 官方客戶端形態重建請求體的 system 與相關欄位（使用全域 device_mid）。
 // 若呼叫方已有帳號與會話資訊，應優先使用 DressSystemFor。
 func DressSystem(body map[string]any) {
-	dev := config.DeviceMid()
+	dev := accountDeviceMid(nil)
 	DressSystemForSKU(body, dev, SessionID(dev), fingerprint.For(nil))
 }
 
@@ -380,7 +380,11 @@ func dateInTimezone(timezone string, now time.Time) string {
 }
 
 // accountDeviceMid 取得帳號專屬裝置指紋；帳號為空或無憑證時回退全域裝置指紋。
+// ZCODE_DEVICE_MID_OVERRIDE 全域覆蓋優先於帳號派生值（A/B 對齊 magpie 用）。
 func accountDeviceMid(acc *model.Account) string {
+	if config.DeviceMidOverride != "" {
+		return config.DeviceMidOverride
+	}
 	if acc != nil {
 		if mid := acc.DeviceMid(); mid != "" {
 			return mid
@@ -394,10 +398,12 @@ func AccountDeviceMid(acc *model.Account) string {
 	return accountDeviceMid(acc)
 }
 
-// ExtractClientSessionKey 依優先順序（x-session-id → x-claude-code-session-id → x-conversation-id）
-// 大小寫不敏感提取客戶端傳入的原始會話鍵；皆無則回傳空串。
+// ExtractClientSessionKey 依優先順序（x-session-id → x-session-affinity →
+// x-claude-code-session-id → x-conversation-id）大小寫不敏感提取客戶端傳入的
+// 原始會話鍵；皆無則回傳空串。x-session-affinity 對齊 omp 的
+// promptCacheSessionHeader。
 func ExtractClientSessionKey(incomingHeaders map[string]string) string {
-	var s1, s2, s3 string
+	var s1, s2, s3, s4 string
 	for k, v := range incomingHeaders {
 		val := strings.TrimSpace(v)
 		if val == "" {
@@ -408,53 +414,51 @@ func ExtractClientSessionKey(incomingHeaders map[string]string) string {
 			if s1 == "" {
 				s1 = val
 			}
-		case "x-claude-code-session-id":
+		case "x-session-affinity":
 			if s2 == "" {
 				s2 = val
 			}
-		case "x-conversation-id":
+		case "x-claude-code-session-id":
 			if s3 == "" {
 				s3 = val
 			}
+		case "x-conversation-id":
+			if s4 == "" {
+				s4 = val
+			}
 		}
 	}
-	if s1 != "" {
-		return s1
+	for _, s := range []string{s1, s2, s3, s4} {
+		if s != "" {
+			return s
+		}
 	}
-	if s2 != "" {
-		return s2
-	}
-	return s3
+	return ""
 }
 
 // AccountSessionID 以帳號裝置指紋與客戶端會話鍵組合派生專屬 UUID v5：
 // 同一帳號多輪對話維持相同 x-session-id 以命中快取，跨帳號故障轉移則派生全新 UUID 避免關聯。
+// ZCODE_SESSION_DIRECT=true 時，客戶端已是標準 UUID 的 session 直接沿用
+// （對齊 magpie sessionOf）；預設維持跨帳號隔離派生。
 func AccountSessionID(incomingHeaders map[string]string, device string) string {
 	if strings.TrimSpace(device) == "" {
-		device = config.DeviceMid()
+		device = accountDeviceMid(nil)
 	}
 	if raw := ExtractClientSessionKey(incomingHeaders); raw != "" {
+		if config.SessionDirect && util.IsUUID(raw) {
+			return strings.ToLower(raw)
+		}
 		return util.UUIDv5("zcode-account-session", device+"\x00"+strings.ToLower(raw))
 	}
 	return SessionID(device)
 }
 
-// SessionIDFromHeaders 依客戶端會話頭（x-session-id / x-claude-code-session-id）
-// 歸一化為標準 UUID；若客戶端未攜帶則以帳號 device 派生穩定 UUID。
-// 確保同一對話的每輪請求維持相同 x-session-id，讓上游 Prompt Cache 穩定命中。
+// SessionIDFromHeaders 依客戶端會話頭（x-session-id / x-session-affinity /
+// x-claude-code-session-id / x-conversation-id）歸一化為標準 UUID；若客戶端
+// 未攜帶則以帳號 device 派生穩定 UUID。確保同一對話的每輪請求維持相同
+// x-session-id，讓上游 Prompt Cache 穩定命中。
 func SessionIDFromHeaders(incomingHeaders map[string]string, device string) string {
-	var raw string
-	for k, v := range incomingHeaders {
-		lower := strings.ToLower(k)
-		if lower == "x-session-id" && strings.TrimSpace(v) != "" {
-			raw = strings.TrimSpace(v)
-			break
-		}
-		if lower == "x-claude-code-session-id" && strings.TrimSpace(v) != "" && raw == "" {
-			raw = strings.TrimSpace(v)
-		}
-	}
-	if raw != "" {
+	if raw := ExtractClientSessionKey(incomingHeaders); raw != "" {
 		if util.IsUUID(raw) {
 			return strings.ToLower(raw)
 		}

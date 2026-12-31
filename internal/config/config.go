@@ -252,6 +252,19 @@ var (
 
 	UserAgent = env("UPSTREAM_USER_AGENT", "ZCode/"+ZcodeClientVersion+" ai-sdk/anthropic/"+ZcodeSDKVersion)
 
+	// UpstreamHTTP2 控制上游 Transport 是否嘗試 HTTP/2；預設 true 保持既有行為，
+	// 設 false 用於 A/B 驗證上游或代理對 HTTP/2 SSE 流控的差異。
+	UpstreamHTTP2 = envBool("ZCODE_UPSTREAM_HTTP2", true)
+	// FingerprintHost 實驗開關：true 時使用宿主平台 SKU（對齊 magpie 無 computer
+	// 時的行為），預設 false 維持桌面 SKU 偽裝。
+	FingerprintHost = envBool("ZCODE_FINGERPRINT_HOST", false)
+	// SessionDirect 實驗開關：true 時客戶端已是 UUID 的 session 直接沿用
+	// （對齊 magpie sessionOf），預設 false 維持跨帳號隔離的 UUID v5 派生。
+	SessionDirect = envBool("ZCODE_SESSION_DIRECT", false)
+	// DeviceMidOverride 全域覆蓋帳號 device_mid（A/B 對齊 magpie 時用）；留空時
+	// 使用帳號派生值或 store 的 device_mid:<id> 設定。
+	DeviceMidOverride = env("ZCODE_DEVICE_MID_OVERRIDE", "")
+
 	// ClientLanguage / ClientTimezone 官方客户端取本机 locale 与时区；
 	// 服务器进程没有用户 locale，默认 unknown（magpie 同款回退值，已验证可通过）。
 	ClientLanguage = env("ZCODE_CLIENT_LANGUAGE", "unknown")
@@ -275,6 +288,13 @@ var (
 	StartPlanAddressConcurrency = max(1, envInt("ZCODE_START_ADDRESS_CONCURRENCY", 6))
 	StartPlanGateWaitSeconds    = max(5, envInt("ZCODE_START_GATE_WAIT_SECONDS", 120))
 
+	// Start Plan 進程級併發 hold（對齊 magpie BUSY_N=5 / 60s / 3min）：
+	// 1s 重試仍被 3008/3009/3010 拒絕的持續併發上限累計達 N 次後，
+	// 全進程暫停發送 Start Plan（JWT）請求 Hold 秒，避免邊緣防火牆 405。
+	StartPlanBusyHoldN      = max(1, envInt("ZCODE_START_BUSY_HOLD_N", 5))
+	StartPlanBusyWindowSecs = max(1, envInt("ZCODE_START_BUSY_WINDOW_SECONDS", 60))
+	StartPlanBusyHoldSecs   = max(1, envInt("ZCODE_START_BUSY_HOLD_SECONDS", 180))
+
 	// ClaimRefreshInterval 背景套餐補領輪詢間隔（秒，預設 30 分鐘；0 表示關閉）。
 	ClaimRefreshInterval = max(0, envInt("ZCODE_CLAIM_REFRESH_INTERVAL", 1800))
 
@@ -288,7 +308,10 @@ var (
 	DualCredentialDegrade = envBool("ZCODE_DUAL_CREDENTIAL_DEGRADE", false)
 
 	// AppVersion 供 /meta 与后台展示；-go 后缀标识运行时版本。
-	AppVersion             = "2.8.0-go"
+	// Release 建置會以 -ldflags -X 注入 tag 版本。
+	AppVersion = "2.9.0-go"
+	// Commit 是建置時注入的 git commit 短 SHA；本機 go build 留空。
+	Commit = ""
 )
 
 // PlatformName 对齐官方客户端的 process.platform 取值（win32/darwin/linux）。

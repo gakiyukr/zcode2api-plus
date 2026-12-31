@@ -53,6 +53,13 @@ func serve() error {
 	}
 	defer func() { _ = st.Close() }()
 	fingerprint.SetSaltResolver(st.FingerprintSalt)
+	fingerprint.SetHostMode(config.FingerprintHost)
+	model.SetDeviceMidResolver(func(accountID string) string {
+		if config.DeviceMidOverride != "" {
+			return config.DeviceMidOverride
+		}
+		return st.DeviceMidOverride(accountID)
+	})
 
 	mux := http.NewServeMux()
 	authSvc := auth.New(st)
@@ -88,6 +95,7 @@ func serve() error {
 	if config.AsyncEnabled {
 		ap := asyncpool.NewPool(st, authSvc, cm)
 		ap.Gate = engine.Gate
+		ap.BusyHold = engine.BusyHold
 		ap.Affinity = engine.Affinity
 		ap.Register(mux)
 	}

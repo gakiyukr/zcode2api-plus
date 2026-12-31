@@ -232,6 +232,9 @@ func TestSessionIDFromHeadersAndQueryID(t *testing.T) {
 	if got := SessionIDFromHeaders(map[string]string{"X-Session-Id": strings.ToUpper(wantUUID)}, "dev-1"); got != wantUUID {
 		t.Fatalf("標準 UUID 應直接沿用: %q", got)
 	}
+	if got := SessionIDFromHeaders(map[string]string{"x-session-affinity": strings.ToUpper(wantUUID)}, "dev-1"); got != wantUUID {
+		t.Fatalf("x-session-affinity 標準 UUID 應直接沿用: %q", got)
+	}
 	// 非 UUID 字串 → 穩定派生 UUID v5
 	s1 := SessionIDFromHeaders(map[string]string{"x-claude-code-session-id": "conv-abc"}, "dev-1")
 	s2 := SessionIDFromHeaders(map[string]string{"x-claude-code-session-id": "conv-abc"}, "dev-2")
@@ -375,6 +378,56 @@ func TestDressSystemFor_NoSharedMapMutation(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestExtractClientSessionKeyAffinity(t *testing.T) {
+	if got := ExtractClientSessionKey(map[string]string{"X-Session-Affinity": "aff-1"}); got != "aff-1" {
+		t.Fatalf("x-session-affinity 應被識別: %q", got)
+	}
+	got := ExtractClientSessionKey(map[string]string{
+		"x-session-id":       "sid-1",
+		"x-session-affinity": "aff-1",
+	})
+	if got != "sid-1" {
+		t.Fatalf("x-session-id 應優先於 x-session-affinity: %q", got)
+	}
+}
+
+func TestAccountSessionIDDirectUUIDMode(t *testing.T) {
+	old := config.SessionDirect
+	t.Cleanup(func() { config.SessionDirect = old })
+	uuid := "11111111-2222-3333-4444-555555555555"
+	headers := map[string]string{"x-session-affinity": strings.ToUpper(uuid)}
+
+	config.SessionDirect = false
+	if got := AccountSessionID(headers, "dev-1"); got == uuid {
+		t.Fatalf("預設應維持跨帳號隔離的 UUID v5 派生，實際直接沿用: %q", got)
+	}
+	config.SessionDirect = true
+	if got := AccountSessionID(headers, "dev-1"); got != uuid {
+		t.Fatalf("ZCODE_SESSION_DIRECT=true 時 UUID 應直接沿用: %q", got)
+	}
+}
+
+func TestDeviceMidOverrideEnv(t *testing.T) {
+	old := config.DeviceMidOverride
+	t.Cleanup(func() { config.DeviceMidOverride = old })
+	config.DeviceMidOverride = "global-mid"
+
+	if got := AccountDeviceMid(nil); got != "global-mid" {
+		t.Fatalf("全域覆蓋應套用到 nil 帳號: %q", got)
+	}
+	acc := jwtAccount()
+	if got := AccountDeviceMid(acc); got != "global-mid" {
+		t.Fatalf("全域覆蓋應優先於帳號派生值: %q", got)
+	}
+	req, err := BuildRequest(acc, "tok", "sgp", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if req.Headers["X-Device-Mid"] != "global-mid" {
+		t.Fatalf("X-Device-Mid 應使用覆蓋值: %q", req.Headers["X-Device-Mid"])
+	}
 }
 
 func TestAccountSessionID_SameAccountStableCrossAccountIsolated(t *testing.T) {

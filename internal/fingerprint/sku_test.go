@@ -4,8 +4,27 @@ import (
 	"strings"
 	"testing"
 
+	"zcode2api/internal/config"
 	"zcode2api/internal/model"
 )
+
+func TestHostModeUsesHostPlatform(t *testing.T) {
+	SetHostMode(true)
+	t.Cleanup(func() { SetHostMode(false) })
+	sku := For(nil)
+	if sku.Platform != config.ClientPlatform() || sku.PlatformName != config.PlatformName() || sku.OsCategory != config.OsCategory() {
+		t.Fatalf("host 模式應使用宿主平台 SKU: %+v (want %s/%s/%s)", sku, config.ClientPlatform(), config.PlatformName(), config.OsCategory())
+	}
+	if sku.OsVersion == "" || sku.Arch != config.ArchName() {
+		t.Fatalf("host 模式 OS/Arch 不符: %+v", sku)
+	}
+
+	SetHostMode(false)
+	desktop := For(nil)
+	if desktop.PlatformName != "win32" && desktop.PlatformName != "darwin" {
+		t.Fatalf("關閉 host 模式應恢復桌面 SKU: %+v", desktop)
+	}
+}
 
 func TestForIsDeterministicAndDesktopOnly(t *testing.T) {
 	acc := model.Create(model.ProviderZai, "sku", "a.b.c")

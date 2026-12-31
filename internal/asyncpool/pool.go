@@ -66,6 +66,8 @@ type Pool struct {
 	Client  *http.Client // nil 时使用与网关一致的上游客户端
 	// Gate Start Plan 雙層併發閘門（生產環境由 main 與 gateway.Engine 共用同一實例）。
 	Gate *gateway.StartPlanGate
+	// BusyHold Start Plan 進程級 BUSY_N hold（生產環境與 gateway.Engine 共用）。
+	BusyHold *gateway.StartPlanBusyHold
 	// Affinity 快取感知會話親和路由表（生產環境由 main 與 gateway.Engine 共用同一實例）。
 	Affinity *gateway.SessionAffinity
 	// BusyRetryDelay 遇 3008/3009/3010 同號重試的延遲（零值預設 1s，測試可縮短）。
@@ -86,6 +88,7 @@ func NewPool(st *store.Store, au *auth.Service, cm *captcha.Manager) *Pool {
 		Auth:     au,
 		Captcha:  cm,
 		Gate:     gateway.NewStartPlanGate(),
+		BusyHold: gateway.NewStartPlanBusyHold(),
 		Affinity: gateway.NewSessionAffinity(gateway.DefaultAffinityMaxEntries, gateway.DefaultAffinityTTL),
 		tickets:  map[string]*ticket{},
 	}
@@ -325,6 +328,10 @@ func (p *Pool) processTicket(ctx context.Context, ticketID string) {
 	for {
 		modelName, _ := body["model"].(string)
 		now := time.Now().Round(0)
+		if p.BusyHold != nil && p.BusyHold.Held(now) {
+			p.emitError(ctx, ticketID, p.BusyHold.Message(now), "rate_limit_error")
+			return
+		}
 		var inFlightFn func(string) int
 		if p.Gate != nil {
 			inFlightFn = p.Gate.AccountInFlight
@@ -480,6 +487,15 @@ func (p *Pool) processTicket(ctx context.Context, ticketID string) {
 				if errors.Is(streamErr, errSkippedCaptchaRetry) {
 					forceCaptcha = true
 					continue
+				}
+				// Start Plan 進程級 hold 已啟動：終止本票，不再換號或重試
+				var busyErr errBusyHold
+				if errors.As(streamErr, &busyErr) {
+					if lease != nil {
+						lease.Release()
+					}
+					p.emitError(ctx, ticketID, busyErr.message, "rate_limit_error")
+					return
 				}
 				// 同號重試後仍被併發拒絕：換下一個帳號，只有全池輪完才回 429
 				if errors.Is(streamErr, errConcurrencyExhausted) {
@@ -774,8 +790,21 @@ func (p *Pool) attemptUpstream(
 			if attempt == 0 {
 				return false, errConcurrencyRetry
 			}
+			narrowed := false
 			if p.Gate != nil {
-				p.Gate.RecordConcurrencyRefusal(acc.ID, addrKey, 1)
+				narrowed = p.Gate.RecordConcurrencyRefusal(acc.ID, addrKey, 1)
+			}
+			// 對齊 magpie busyCap：未觸發帳號收窄的持續上限計入進程級 hold。
+			if !narrowed && p.BusyHold != nil {
+				now := time.Now().Round(0)
+				p.BusyHold.RecordCap(now)
+				if p.BusyHold.Held(now) {
+					return false, errBusyHold{message: p.BusyHold.Message(now)}
+				}
+			}
+			if p.BusyHold != nil && p.BusyHold.Held(time.Now().Round(0)) {
+				now := time.Now().Round(0)
+				return false, errBusyHold{message: p.BusyHold.Message(now)}
 			}
 			web.Warn(ticketID, fmt.Sprintf("帳號 %s 模型併發准入持續受限，保留帳號狀態並換號", acc.Name))
 			return false, errConcurrencyExhausted
@@ -917,6 +946,11 @@ var errConcurrencyRetry = errors.New("上游併發准入受限重試")
 
 // errConcurrencyExhausted 同號重試後仍被併發拒絕：換下一個帳號，不暫停出口。
 var errConcurrencyExhausted = errors.New("上游併發准入持續受限，換號")
+
+// errBusyHold Start Plan 進程級 hold 已啟動：終止票務，訊息由呼叫端投遞。
+type errBusyHold struct{ message string }
+
+func (e errBusyHold) Error() string { return e.message }
 
 // errDelivered 非 200 错误体已作为 error 事件投递给客户端，任务直接结束。
 var errDelivered = errors.New("已投递错误事件")

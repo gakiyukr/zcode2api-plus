@@ -106,7 +106,15 @@ sudo ./deploy/manage.sh docker-install         # Docker（未驗證）
 | `ZCODE_EGRESS_PROBE_INTERVAL` | 600 | 匿名出口巡檢間隔（秒，0=關閉） |
 | `ZCODE_EGRESS_PROBE_WORKERS` | 4 | 出口巡檢併發上限 |
 | `ZCODE_CLIENT_VERSION` | 自動（本機 ZCode 版本，否則 `4.2.1`） | 宣告給上游的客戶端版本；別名 `ZCODE_APP_VERSION`。上游已停止服務 `4.0.0`（空信封靜默拒絕） |
+| `UPSTREAM_USER_AGENT` | `ZCode/<版本> ai-sdk/anthropic/<SDK>` | 覆蓋上游 `User-Agent`；搭配 `ZCODE_CLIENT_VERSION=4.2.0` 做 A/B |
 | `ZCODE_SUSPENSION_HOLD_SECONDS` | 86400 | 上游明確停用 Start Plan 帳號（405/3012 違規代理文案）後的隔離秒數 |
+| `ZCODE_UPSTREAM_HTTP2` | true | 上游 Transport 是否嘗試 HTTP/2；false 可關閉 h2 做 A/B 或繞過上游 h2 SSE 流控異常 |
+| `ZCODE_FINGERPRINT_HOST` | false | 實驗開關：使用宿主平台 SKU（對齊 magpie 無 `computer` 時的行為） |
+| `ZCODE_SESSION_DIRECT` | false | 實驗開關：客戶端已是 UUID 的 session 直接沿用（對齊 magpie `sessionOf`）；預設維持跨帳號隔離派生 |
+| `ZCODE_DEVICE_MID_OVERRIDE` | 空 | 全域覆蓋 `device_mid`（A/B 對齊 magpie）；帳號級覆蓋可寫 meta 鍵 `device_mid:<accountID>` |
+| `ZCODE_START_BUSY_HOLD_N` | 5 | Start Plan 進程級 hold 門檻：1s 重試仍被 3008/3009/3010 拒絕的次數 |
+| `ZCODE_START_BUSY_WINDOW_SECONDS` | 60 | Start Plan hold 計數窗口（秒） |
+| `ZCODE_START_BUSY_HOLD_SECONDS` | 180 | Start Plan hold 持續秒數；hold 期間只暫停免費 JWT 通道，API Key 不受影響 |
 
 訪客提交的邀請碼存於數據庫（後台「設置」頁可改），不走環境變量。
 

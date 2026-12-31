@@ -247,10 +247,12 @@ func ConvertResponsesResponse(payload map[string]any) map[string]any {
 }
 
 // messageToResponsesOutput 把 Anthropic content 转换为 output item 数组：
-// text block → message item（content[0] 为 output_text）；tool_use → function_call item。
+// thinking block → reasoning item（summary）；text block → message item
+// （content[0] 为 output_text）；tool_use → function_call item。
 func messageToResponsesOutput(message map[string]any) ([]any, bool) {
 	var output []any
 	texts := []string{}
+	reasoning := ""
 	rawBlocks, _ := message["content"].([]any)
 	for _, raw := range rawBlocks {
 		block, ok := raw.(map[string]any)
@@ -261,6 +263,10 @@ func messageToResponsesOutput(message map[string]any) ([]any, bool) {
 		case "text":
 			t, _ := block["text"].(string)
 			texts = append(texts, t)
+		case "thinking":
+			if t, _ := block["thinking"].(string); t != "" {
+				reasoning += t
+			}
 		case "tool_use":
 			toolInput := block["input"]
 			if toolInput == nil {
@@ -291,8 +297,21 @@ func messageToResponsesOutput(message map[string]any) ([]any, bool) {
 			"annotations": []any{},
 		}},
 	}
-	// message item 在前、function_call 在后（Responses 惯例）
-	return append([]any{messageItem}, output...), true
+	// reasoning item 在 message 前（思考先於回答），function_call 在後。
+	items := make([]any, 0, len(output)+2)
+	if reasoning != "" {
+		items = append(items, map[string]any{
+			"type": "reasoning",
+			"id":   "rs_" + stringOf(message["id"]),
+			"summary": []any{map[string]any{
+				"type": "summary_text",
+				"text": reasoning,
+			}},
+		})
+	}
+	items = append(items, messageItem)
+	items = append(items, output...)
+	return items, true
 }
 
 // responsesUsage Anthropic usage → Responses usage（直接 token 计数）。
@@ -402,7 +421,7 @@ func (h *Handler) handleResponses(w http.ResponseWriter, r *http.Request) {
 	if result.Delivered {
 		return
 	}
-	gateway.WriteJSON(w, result.Status, result.Body)
+	gateway.WriteJSONWithRetry(w, result.Status, result.Body, result.RetryAfter)
 }
 
 // deliverResponsesJSON 非流式交付。

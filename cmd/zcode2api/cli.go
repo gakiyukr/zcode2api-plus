@@ -32,6 +32,7 @@ const cliUsage = `ZCode2api (Go)
 
 用法:
   zcode2api serve [--port 3000]        启动网关 + 后台 UI
+  zcode2api version                    查看版本
   zcode2api login zai [--no-browser]   通过 OAuth 登录 Z.AI 并自动加入账号池
   zcode2api add-account zai <name> <jwt|key>   添加轮询账号
   zcode2api accounts [zai]             查看账号列表
@@ -51,6 +52,13 @@ func runCLI(cmd string, rest []string, serveFn func() error) int {
 	switch cmd {
 	case "", "help", "-h", "--help":
 		fmt.Print(cliUsage)
+		return 0
+	case "version", "-v", "--version":
+		if config.Commit != "" {
+			fmt.Printf("zcode2api-plus %s (%s)\n", config.AppVersion, config.Commit)
+		} else {
+			fmt.Printf("zcode2api-plus %s\n", config.AppVersion)
+		}
 		return 0
 	case "serve":
 		if i := indexOf(rest, "--port"); i >= 0 && i+1 < len(rest) {
@@ -130,6 +138,13 @@ func openStore() *store.Store {
 		os.Exit(1)
 	}
 	fingerprint.SetSaltResolver(st.FingerprintSalt)
+	fingerprint.SetHostMode(config.FingerprintHost)
+	model.SetDeviceMidResolver(func(accountID string) string {
+		if config.DeviceMidOverride != "" {
+			return config.DeviceMidOverride
+		}
+		return st.DeviceMidOverride(accountID)
+	})
 	printGeneratedKeys(st)
 	return st
 }

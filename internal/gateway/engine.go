@@ -6,6 +6,7 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -68,6 +69,8 @@ type Engine struct {
 	Client  *http.Client
 	// Gate 管理 Start Plan（JWT）雙層併發（單號 3 + 同出口 6）與自適應收窄。
 	Gate *StartPlanGate
+	// BusyHold 管理 Start Plan 進程級 BUSY_N hold（持續併發上限 → 暫停免費通道）。
+	BusyHold *StartPlanBusyHold
 	// Affinity 管理三級會話親和性路由（LRU 8192，TTL 30m），提升上游 Prompt Cache 命中率。
 	Affinity *SessionAffinity
 
@@ -93,6 +96,7 @@ func NewEngine(st *store.Store, cm *captcha.Manager, client *http.Client) *Engin
 		Captcha:            cm,
 		Client:             client,
 		Gate:               NewStartPlanGate(),
+		BusyHold:           NewStartPlanBusyHold(),
 		Affinity:           NewSessionAffinity(DefaultAffinityMaxEntries, DefaultAffinityTTL),
 		BusyRetryDelays:    startPlanBusyRetryDelays,
 		ReplayDelay:        DefaultReplayDelay,
@@ -146,19 +150,23 @@ func (e *Engine) clientFor(acc *model.Account) *http.Client {
 	return &http.Client{Transport: t}
 }
 
-// defaultUpstreamClient 對齊官方與長串流語義：強制啟用 HTTP/2、SmartDialContext（IPv6 零位元組自動降級）、
+// defaultUpstreamClient 對齊官方與長串流語義：預設啟用 HTTP/2（可用
+// ZCODE_UPSTREAM_HTTP2=false 關閉作 A/B）、SmartDialContext（IPv6 零位元組自動降級）、
 // 響應頭最長 120s、響應體串流讀取不設總逾時。
 func defaultUpstreamClient() *http.Client {
-	return &http.Client{
-		Transport: &http.Transport{
-			DialContext:           proxy.SmartDialContext,
-			ForceAttemptHTTP2:     true,
-			TLSHandshakeTimeout:   10 * time.Second,
-			ResponseHeaderTimeout: 120 * time.Second,
-			MaxIdleConnsPerHost:   8,
-			IdleConnTimeout:       90 * time.Second,
-		},
+	t := &http.Transport{
+		DialContext:           proxy.SmartDialContext,
+		ForceAttemptHTTP2:     config.UpstreamHTTP2,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 120 * time.Second,
+		MaxIdleConnsPerHost:   8,
+		IdleConnTimeout:       90 * time.Second,
 	}
+	if !config.UpstreamHTTP2 {
+		// 空但非 nil 的 TLSNextProto 讓 net/http 不再協商 h2。
+		t.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+	}
+	return &http.Client{Transport: t}
 }
 
 // runResult 循环结束状态：Delivered=true 表示已通过 deliver 交付上游 200
@@ -167,6 +175,8 @@ type runResult struct {
 	Delivered bool
 	Status    int
 	Body      any
+	// RetryAfter 非零時由 HTTP 層寫入 Retry-After 秒數（目前僅 Start Plan hold 使用）。
+	RetryAfter int
 }
 
 // emptyReply 暫存非串流 HTTP 200 空回覆（無文字也無 tool_use），供全池皆空時原樣交回。
@@ -235,6 +245,7 @@ func (e *Engine) RunMessages(ctx context.Context, body map[string]any, incomingH
 	var lastEmpty *emptyReply
 	edgeBlocked := false
 	concurrencyRefused := false
+	triedNonJWT := false
 	bare429Count := 0
 	var firstBare429Acc *model.Account
 
@@ -246,10 +257,19 @@ func (e *Engine) RunMessages(ctx context.Context, body map[string]any, incomingH
 		if e.Gate != nil {
 			inFlightFn = e.Gate.AccountInFlight
 		}
+		busyHeld := e.BusyHold != nil && e.BusyHold.Held(now)
+		var filter func(*model.Account) bool
+		if busyHeld {
+			// hold 只暫停 Start Plan（JWT）；API Key 通道照常，雙憑證帳號可降級。
+			filter = func(cand *model.Account) bool {
+				return cand.Mode != "jwt" || e.canDegrade(cand)
+			}
+		}
 		acc := e.Store.SelectSmart(model.ProviderZai, tried, modelName, store.SelectOptions{
 			Now:         now,
 			PreferredID: preferredID,
 			InFlight:    inFlightFn,
+			Filter:      filter,
 			CanStick: func(cand *model.Account) bool {
 				ak := AddressKeyFor(cand)
 				if EdgeHeldFor(ak, now) {
@@ -267,6 +287,9 @@ func (e *Engine) RunMessages(ctx context.Context, body map[string]any, incomingH
 			break
 		}
 		tried[acc.ID] = true
+		if acc.Mode != "jwt" {
+			triedNonJWT = true
+		}
 		if EdgeHeldFor(AddressKeyFor(acc), now) {
 			edgeBlocked = true
 			if acc.ID == preferredID && e.Affinity != nil {
@@ -347,6 +370,11 @@ func (e *Engine) RunMessages(ctx context.Context, body map[string]any, incomingH
 		web.ReqErr(reqID, "所有可用帳號均遭遇上游併發限制")
 		return errResult(http.StatusTooManyRequests, "upstream_rate_limit",
 			"所有可用帳號目前均遭遇上游併發限制，請稍後重試")
+	}
+
+	if e.BusyHold != nil && e.BusyHold.Held(e.wallNow()) && !triedNonJWT {
+		web.ReqErr(reqID, "Start Plan 處於 BUSY_N hold，暫停發送免費通道")
+		return e.busyHeldResult()
 	}
 
 	if modelName != "" {
@@ -483,6 +511,13 @@ func (e *Engine) tryAccount(
 	needsCaptcha := acc.Mode == "jwt"
 	addrKey := AddressKeyFor(acc)
 	altTried := false
+
+	if needsCaptcha && e.BusyHold != nil && e.BusyHold.Held(e.wallNow()) {
+		if e.canDegrade(acc) {
+			return e.tryDegradedCredential(ctx, reqID, acc, addrKey, body, modelName, stream, retryEmpty, incomingHeaders, deliver)
+		}
+		return attemptResult{switchAccount: true}
+	}
 
 	var lease *GateLease
 	if needsCaptcha && e.Gate != nil {
@@ -850,9 +885,19 @@ func (e *Engine) handleUpstreamError(
 
 	// 4) 429 且 code∈{3008,3009,3010}：併發准入限制，帳號仍可用，先於持槽期回報閘門再交由外層釋槽睡眠重試
 	if IsModelConcurrencyLimit(resp.StatusCode, text) {
+		narrowed := false
 		if needsCaptcha && e.Gate != nil {
 			// 只記錄自適應收窄；不再把同帳號排回隊首，更不暫停整個出口。
-			e.Gate.RecordConcurrencyRefusal(acc.ID, addrKey, busyAttempt)
+			narrowed = e.Gate.RecordConcurrencyRefusal(acc.ID, addrKey, busyAttempt)
+		}
+		// 對齊 magpie busyCap：只有 1s 重試仍被拒（busyAttempt==1）且未觸發
+		// 帳號收窄的持續上限才計入進程級 hold；hold 期間不重複計數。
+		if needsCaptcha && busyAttempt == 1 && !narrowed && e.BusyHold != nil {
+			e.BusyHold.RecordCap(e.wallNow())
+		}
+		if needsCaptcha && e.BusyHold != nil && e.BusyHold.Held(e.wallNow()) {
+			web.Warn(reqID, fmt.Sprintf("Start Plan 觸發 BUSY_N hold，暫停發送 %d s", e.BusyHold.RetryAfter(e.wallNow())))
+			return attemptResult{final: e.busyHeldResult()}
 		}
 		if busyAttempt < len(e.BusyRetryDelays) {
 			delay := e.BusyRetryDelays[busyAttempt]
@@ -1282,6 +1327,23 @@ func errResult(status int, errType, msg string) runResult {
 		Status: status,
 		Body:   map[string]any{"error": map[string]any{"message": msg, "type": errType}},
 	}
+}
+
+// busyHeldResult 回傳 Start Plan hold 期間的 429 與 Retry-After。
+func (e *Engine) busyHeldResult() runResult {
+	now := e.wallNow()
+	wait := 1
+	msg := StartPlanBusyMessage(wait)
+	if e.BusyHold != nil {
+		wait = e.BusyHold.RetryAfter(now)
+		if wait <= 0 {
+			wait = 1
+		}
+		msg = e.BusyHold.Message(now)
+	}
+	res := errResult(http.StatusTooManyRequests, "rate_limit_error", msg)
+	res.RetryAfter = wait
+	return res
 }
 
 // canceledResult 客户端主动断开时的统一响应。
