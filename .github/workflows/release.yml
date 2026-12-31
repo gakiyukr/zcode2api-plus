@@ -12,29 +12,51 @@ permissions:
 
 jobs:
   build:
-    strategy:
-      matrix:
-        include:
-          - { goos: linux,  goarch: amd64 }
-          - { goos: linux,  goarch: arm64 }
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
 
       - name: Build
-        env:
-          GOOS: ${{ matrix.goos }}
-          GOARCH: ${{ matrix.goarch }}
         shell: bash
         run: |
-          OUT="zcode2api-${GOOS}-${GOARCH}"
-          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$OUT" ./cmd/zcode2api
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          COMMIT="${GITHUB_SHA::7}"
+          for arch in amd64 arm64; do
+            OUT="zcode2api-linux-${arch}"
+            CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" go build -trimpath \
+              -ldflags="-s -w -X zcode2api/internal/config.AppVersion=${VERSION} -X zcode2api/internal/config.Commit=${COMMIT}" \
+              -o "${OUT}" ./cmd/zcode2api
+          done
 
-      - name: Upload to Release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: zcode2api-*
+      - name: Verify version injection
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          OUT="$(./zcode2api-linux-amd64 version)"
+          echo "${OUT}"
+          case "${OUT}" in
+            *"${VERSION}"*) ;;
+            *) echo "amd64 version mismatch: ${OUT}" >&2; exit 1 ;;
+          esac
+          grep -a -q "${VERSION}" zcode2api-linux-arm64
+
+      - name: Create or update Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" zcode2api-linux-amd64 zcode2api-linux-arm64 --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" \
+              --title "${GITHUB_REF_NAME}" \
+              --generate-notes \
+              zcode2api-linux-amd64 zcode2api-linux-arm64
+          fi
