@@ -640,3 +640,31 @@ func TestTouchAndClaimFallbackToDirectWhenProxyHasNoDelivery(t *testing.T) {
 		t.Fatalf("claim result=%#v directClaim=%d, want direct claim", res, directClaim)
 	}
 }
+
+func TestTouchPlansDirectFallbackErrorIsNotMasked(t *testing.T) {
+	acc := newTestAccount(t)
+	acc.ID = "acc-proxy-err"
+	proxyURL := "socks5h://127.0.0.1:1080"
+	acc.ProxyURL = &proxyURL
+	proxyClient := &fakeBilling{responses: map[string]func(upstreamCall) (int, string){
+		"/api/v1/marketing/touch": func(upstreamCall) (int, string) {
+			return http.StatusOK, `{"code":0,"data":{"deliveries":[]}}`
+		},
+	}}
+	directClient := &fakeBilling{responses: map[string]func(upstreamCall) (int, string){
+		"/api/v1/marketing/touch": func(upstreamCall) (int, string) {
+			return http.StatusTooManyRequests, `{"code":429,"msg":"rate limited"}`
+		},
+	}}
+	svc := &Service{
+		Captcha:        newSolvedManager(t),
+		GetRetryDelays: []time.Duration{},
+		proxyClient: func(string, time.Duration) (HTTPClient, error) {
+			return proxyClient, nil
+		},
+		directClient: directClient,
+	}
+	if _, err := svc.TouchPlans(acc); err == nil {
+		t.Fatal("直連失敗時應回傳錯誤，而不是誤報沒有待領取的套餐")
+	}
+}

@@ -127,6 +127,8 @@ WEEKEND BUILD 等限時活動）的可領方案，按優先級逐個 `billing/cl
 120 分鐘；存於 meta 表，儲存後即時喚醒背景循環，環境變數 `ZCODE_CLAIM_REFRESH_INTERVAL`
 僅作為初始預設）。後台賬號頁另有「領取活動套餐」按鈕（工具欄全量 + JWT 賬號行內單賬號），
 一次領取該賬號所有可領方案；`GET /admin/api/claim/preview` 可查看合併後的活動方案清單。
+若賬號設有出站代理但 `marketing/touch` 經代理沒有投放（例如 WARP 出口被活動端點忽略），
+會自動改用直連再查一次；直連找到活動時，後續 `billing/claim` 也走直連完成領取。
 
 ## 發佈與開發
 

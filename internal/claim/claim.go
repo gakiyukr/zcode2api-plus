@@ -486,11 +486,15 @@ func (s *Service) TouchPlansContext(ctx context.Context, acc *model.Account) ([]
 		web.Warn("claim", fmt.Sprintf("账号 %s marketing/touch 经代理无投放，改用直连", acc.Name))
 		return directPlans, nil
 	}
+	if directErr != nil {
+		web.Warn("claim", fmt.Sprintf("账号 %s marketing/touch 直连失败: %v", acc.Name, directErr))
+		if err != nil {
+			return nil, err
+		}
+		return nil, directErr
+	}
 	if err != nil {
 		return nil, err
-	}
-	if directErr != nil {
-		return plans, nil
 	}
 	s.markDirect(acc.ID, false)
 	return directPlans, nil
