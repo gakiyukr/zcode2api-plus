@@ -156,6 +156,16 @@ func (s *Store) init() error {
 		);
 		CREATE INDEX IF NOT EXISTS idx_acc_provider ON %s (provider);
 		CREATE INDEX IF NOT EXISTS idx_acc_status   ON %s (status);
+		CREATE TABLE IF NOT EXISTS operation_logs (
+			id      INTEGER PRIMARY KEY AUTOINCREMENT,
+			time    TEXT NOT NULL,
+			level   TEXT NOT NULL,
+			action  TEXT NOT NULL,
+			target  TEXT NOT NULL DEFAULT '',
+			status  TEXT NOT NULL,
+			message TEXT NOT NULL DEFAULT '',
+			detail  TEXT NOT NULL DEFAULT ''
+		);
 	`, metaTable, accountsTable, accountsTable, accountsTable)); err != nil {
 		return err
 	}

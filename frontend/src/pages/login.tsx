@@ -8,6 +8,7 @@ import { Card, CardContent } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { adminKey } from '@/lib/admin-key'
 import { verifyKey } from '@/lib/api'
+import { toastError } from '@/lib/error-detail'
 
 export function LoginPage() {
   const navigate = useNavigate()
@@ -44,7 +45,7 @@ export function LoginPage() {
         toast.error('密碼無效')
       }
     } catch (e) {
-      toast.error(e instanceof TypeError ? '連線失敗' : e instanceof Error && e.message ? e.message : '連線失敗')
+      toastError(e instanceof TypeError ? '連線失敗' : '登入失敗', e)
     } finally {
       setBusy(false)
     }

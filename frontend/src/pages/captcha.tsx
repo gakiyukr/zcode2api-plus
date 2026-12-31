@@ -4,6 +4,7 @@ import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { api, errMsg } from '@/lib/api'
+import { toastError } from '@/lib/error-detail'
 import type { CaptchaConfig } from '@/lib/types'
 
 const SDK_URL = 'https://o.alicdn.com/captcha-frontend/aliyunCaptcha/AliyunCaptcha.js'
@@ -147,7 +148,7 @@ export function CaptchaPage() {
           const method = inst.startTracelessVerification ?? inst.show
           method?.call(inst)
         } catch (e) {
-          toast.error('啟動驗證失敗：' + errMsg(e))
+          toastError('啟動驗證失敗', e)
           reset()
         }
       },
@@ -160,7 +161,7 @@ export function CaptchaPage() {
           }
         } catch (e) {
           if (aliveRef.current) {
-            toast.error('提交失敗：' + errMsg(e))
+            toastError('提交驗證失敗', e)
             setHint('驗證已通過但提交失敗，請重新點擊「開始驗證」。')
           }
         }

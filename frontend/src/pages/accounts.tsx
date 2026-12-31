@@ -42,6 +42,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
 import { api, errMsg } from '@/lib/api'
+import { toastError, toastWarningDetail } from '@/lib/error-detail'
 import { fmt, fmtCompact, fmtDate, normalizeModel, proxyScheme } from '@/lib/format'
 import { STATUS_LABEL, type Account, type AccountStatus, type AccountsResponse, type ProxyProfile } from '@/lib/types'
 
@@ -172,7 +173,7 @@ export function AccountsPage() {
       toast.success(`新增 ${d.count} 個帳號`)
       invalidate()
     } catch (e) {
-      toast.error('新增失敗：' + errMsg(e))
+      toastError('新增賬號失敗', e)
     } finally {
       setAdding(false)
     }
@@ -186,7 +187,7 @@ export function AccountsPage() {
       setLoginStatus('已產生授權連結，複製到瀏覽器開啟並完成 Z.AI 登入…')
       setLoginErr(false)
     } catch (e) {
-      toast.error('發起登入失敗：' + errMsg(e))
+      toastError('發起登入失敗', e)
     } finally {
       setStarting(false)
     }
@@ -269,7 +270,7 @@ export function AccountsPage() {
       toast.success('已儲存')
       invalidate()
     } catch (e) {
-      toast.error('儲存失敗：' + errMsg(e))
+      toastError('儲存賬號失敗', e)
     } finally {
       setSaving(false)
     }
@@ -298,7 +299,7 @@ export function AccountsPage() {
           }
           invalidate()
         } catch (e) {
-          toast.error('刪除失敗：' + errMsg(e))
+          toastError('刪除賬號失敗', e)
         }
       },
     })
@@ -309,7 +310,7 @@ export function AccountsPage() {
       await api('POST', '/accounts/' + encodeURIComponent(a.id) + '/enabled', { enabled: a.status === 'disabled' })
       invalidate()
     } catch (e) {
-      toast.error('操作失敗：' + errMsg(e))
+      toastError('切換賬號狀態失敗', e)
     }
   }
 
@@ -365,7 +366,7 @@ export function AccountsPage() {
       setBatchProxyOpen(false)
       finishBatch(d, '已修改出口線路')
     } catch (e) {
-      toast.error('批量修改代理失敗：' + errMsg(e))
+      toastError('批量修改代理失敗', e)
     } finally {
       setBatchBusy(false)
     }
@@ -393,7 +394,7 @@ export function AccountsPage() {
           })
           finishBatch(d, enabled ? '已啟用' : '已停止')
         } catch (e) {
-          toast.error(`${verb}失敗：` + errMsg(e))
+          toastError(`${verb}賬號失敗`, e)
         } finally {
           setBatchBusy(false)
         }
@@ -418,7 +419,7 @@ export function AccountsPage() {
           toast.success('已歸檔')
           invalidate()
         } catch (e) {
-          toast.error('歸檔失敗：' + errMsg(e))
+          toastError('歸檔賬號失敗', e)
         }
       },
     })
@@ -430,7 +431,7 @@ export function AccountsPage() {
       toast.success('已恢復到帳號池')
       invalidate()
     } catch (e) {
-      toast.error('恢復失敗：' + errMsg(e))
+      toastError('恢復賬號失敗', e)
     }
   }
 
@@ -451,12 +452,16 @@ export function AccountsPage() {
     try {
       const d = await api<{ ok?: boolean; message?: string; result?: { error?: string } }>('POST', '/accounts/' + encodeURIComponent(a.id) + '/refresh')
       if (d.ok === false) {
-        toast.warning(d.message || d.result?.error || '額度刷新未成功')
+        toastWarningDetail(
+          '更新賬號額度',
+          d.message || d.result?.error || '額度刷新未成功',
+          JSON.stringify(d, null, 2),
+        )
       } else {
         toast.success('額度已重新整理')
       }
     } catch (e) {
-      toast.error('重新整理失敗：' + errMsg(e))
+      toastError('更新賬號額度失敗', e)
     } finally {
       setRefreshing((s) => {
         const next = new Set(s)
@@ -478,7 +483,7 @@ export function AccountsPage() {
       toast.success(`重新整理完成：成功 ${d.summary.ok}，失敗 ${d.summary.fail}`)
       invalidate()
     } catch (e) {
-      toast.error('重新整理失敗：' + errMsg(e))
+      toastError('更新全部額度失敗', e)
     } finally {
       setRefreshingAll(false)
     }
@@ -489,7 +494,11 @@ export function AccountsPage() {
 
   function claimOutcomeToast(name: string, d: { outcomes: { ok: boolean; already_claimed?: boolean; plan_name?: string; message?: string }[]; summary: { ok: number; fail: number } }) {
     for (const o of d.outcomes.filter((x) => !x.ok)) {
-      toast.warning(`${name}${o.plan_name ? ` · ${o.plan_name}` : ''} 領取失敗：${o.message ?? '未知原因'}`)
+      toastWarningDetail(
+        '領取活動套餐',
+        `${name}${o.plan_name ? ` · ${o.plan_name}` : ''} 領取失敗：${o.message ?? '未知原因'}`,
+        `帳號：${name}\n方案：${o.plan_name || '—'}\n錯誤：${o.message || '未知原因'}\n\n完整回應：\n${JSON.stringify(d, null, 2)}`,
+      )
     }
     const claimed = d.outcomes.filter((x) => x.ok && !x.already_claimed && x.plan_name).map((x) => x.plan_name)
     const already = d.outcomes.filter((x) => x.ok && x.already_claimed).length
@@ -508,7 +517,7 @@ export function AccountsPage() {
       )
       claimOutcomeToast(a.email || a.name || a.id, d)
     } catch (e) {
-      toast.error('領取失敗：' + errMsg(e))
+      toastError('領取活動套餐失敗', e)
     } finally {
       setClaiming((s) => {
         const next = new Set(s)
@@ -527,12 +536,16 @@ export function AccountsPage() {
         try {
           const d = await api<{ outcomes: { account_name?: string; ok: boolean; already_claimed?: boolean; plan_name?: string; message?: string }[]; summary: { ok: number; fail: number } }>('POST', '/claim', {})
           for (const o of d.outcomes.filter((x) => !x.ok)) {
-            toast.warning(`${o.account_name ?? ''}${o.plan_name ? ` · ${o.plan_name}` : ''} 領取失敗：${o.message ?? '未知原因'}`)
+            toastWarningDetail(
+              '領取活動套餐',
+              `${o.account_name ?? ''}${o.plan_name ? ` · ${o.plan_name}` : ''} 領取失敗：${o.message ?? '未知原因'}`,
+              `帳號：${o.account_name || '—'}\n方案：${o.plan_name || '—'}\n錯誤：${o.message || '未知原因'}\n\n完整回應：\n${JSON.stringify(d, null, 2)}`,
+            )
           }
           toast.success(`套餐領取完成：成功 ${d.summary.ok}，失敗 ${d.summary.fail}`)
           invalidate()
         } catch (e) {
-          toast.error('領取失敗：' + errMsg(e))
+          toastError('領取活動套餐失敗', e)
         }
       },
     })
@@ -554,7 +567,7 @@ export function AccountsPage() {
           toast.success('已重置統計')
           invalidate()
         } catch (e) {
-          toast.error('重置失敗：' + errMsg(e))
+          toastError('重置統計失敗', e)
         }
       },
     })
@@ -571,7 +584,7 @@ export function AccountsPage() {
       a.click()
       setTimeout(() => URL.revokeObjectURL(blobURL), 10_000)
     } catch (e) {
-      toast.error('匯出失敗：' + errMsg(e))
+      toastError('匯出資料失敗', e)
     }
   }
 
@@ -584,7 +597,7 @@ export function AccountsPage() {
       toast.success(`匯入 ${d.count} 個帳號`)
       invalidate()
     } catch (e) {
-      toast.error('匯入失敗：' + errMsg(e))
+      toastError('匯入資料失敗', e)
     }
     ev.target.value = ''
   }

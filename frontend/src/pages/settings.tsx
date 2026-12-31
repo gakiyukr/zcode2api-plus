@@ -18,7 +18,8 @@ import { Label } from '@/components/ui/label'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { adminKey } from '@/lib/admin-key'
-import { api, errMsg } from '@/lib/api'
+import { api } from '@/lib/api'
+import { toastError } from '@/lib/error-detail'
 import type { SettingsResponse } from '@/lib/types'
 
 export function SettingsPage() {
@@ -94,7 +95,7 @@ export function SettingsPage() {
       void qc.invalidateQueries({ queryKey: ['settings'] })
       toast.success('已儲存')
     } catch (err) {
-      toast.error('儲存失敗：' + errMsg(err))
+      toastError('儲存設定失敗', err)
     } finally {
       setSaving(false)
     }

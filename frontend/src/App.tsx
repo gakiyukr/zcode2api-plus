@@ -12,6 +12,8 @@ import { CaptchaPage } from '@/pages/captcha'
 import { SettingsPage } from '@/pages/settings'
 import { SystemPage } from '@/pages/system'
 import { GuestPage } from '@/pages/guest'
+import { LogsPage } from '@/pages/logs'
+import { ErrorDetailDialog } from '@/components/error-detail-dialog'
 
 /* 主框架：驗證通過才掛側欄與頂欄，頁面內容由巢狀路由提供 */
 function Shell() {
@@ -32,7 +34,8 @@ function Shell() {
 
 export default function App() {
   return (
-    <Routes>
+    <>
+      <Routes>
       <Route path="/" element={<Navigate to="/admin/dashboard" replace />} />
       <Route path="/admin/login" element={<LoginPage />} />
       {/* 訪客提交頁：獨立於後台框架，不使用後台密鑰 */}
@@ -43,12 +46,15 @@ export default function App() {
         <Route path="/admin/accounts" element={<AccountsPage />} />
         <Route path="/admin/proxies" element={<ProxiesPage />} />
         <Route path="/admin/captcha" element={<CaptchaPage />} />
+        <Route path="/admin/logs" element={<LogsPage />} />
         <Route path="/admin/settings" element={<SettingsPage />} />
         <Route path="/admin/system" element={<SystemPage />} />
         {/* SPA 內部路由後備：未知 /admin/* 路徑一律回首頁，重新整理不落 404 */}
         <Route path="/admin/*" element={<Navigate to="/admin/dashboard" replace />} />
       </Route>
-      <Route path="*" element={<Navigate to="/admin/dashboard" replace />} />
-    </Routes>
+        <Route path="*" element={<Navigate to="/admin/dashboard" replace />} />
+      </Routes>
+      <ErrorDetailDialog />
+    </>
   )
 }

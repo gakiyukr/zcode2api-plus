@@ -35,49 +35,62 @@ func New(st *store.Store, au *auth.Service, cm *captcha.Manager, qs *quota.Servi
 	return &Handler{Store: st, Auth: au, Captcha: cm, Quota: qs, StartedAt: time.Now()}
 }
 
-// Register 在 mux 上注册全部 /admin/api/* 路由；每个端点先过后台密钥鉴权。
+// Register 在 mux 上注册全部 /admin/api/* 路由；每个端点先过后台密钥鉴权，
+// 寫入類操作會自動記入操作日誌（operation_logs）。
 func (h *Handler) Register(mux *http.ServeMux) {
-	guard := func(next func(http.ResponseWriter, *http.Request)) http.HandlerFunc {
+	guard := func(action string, next func(http.ResponseWriter, *http.Request)) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			if e := h.Auth.VerifyAdminKey(r); e != nil {
 				writeAuthError(w, e)
 				return
 			}
-			next(w, r)
+			if r.Method == http.MethodGet || r.Method == http.MethodHead {
+				next(w, r)
+				return
+			}
+			cw := &captureWriter{ResponseWriter: w}
+			started := time.Now()
+			next(cw, r)
+			if r.Method == http.MethodDelete && r.URL.Path == "/admin/api/logs" {
+				return
+			}
+			h.recordOperation(r, action, cw, started)
 		}
 	}
-	mux.HandleFunc("GET /admin/api/verify", guard(h.handleVerify))
-	mux.HandleFunc("GET /admin/api/system", guard(h.handleSystem))
-	mux.HandleFunc("GET /admin/api/accounts", guard(h.handleListAccounts))
-	mux.HandleFunc("POST /admin/api/accounts", guard(h.handleAddAccounts))
-	mux.HandleFunc("DELETE /admin/api/accounts", guard(h.handleDeleteAccounts))
-	mux.HandleFunc("POST /admin/api/accounts/batch", guard(h.handleBatchAccounts))
-	mux.HandleFunc("PUT /admin/api/accounts/{account_id}", guard(h.handleEditAccount))
-	mux.HandleFunc("POST /admin/api/accounts/{account_id}/enabled", guard(h.handleSetEnabled))
-	mux.HandleFunc("POST /admin/api/accounts/{account_id}/archived", guard(h.handleSetArchived))
-	mux.HandleFunc("POST /admin/api/accounts/refresh", guard(h.handleRefreshAll))
-	mux.HandleFunc("POST /admin/api/accounts/{account_id}/refresh", guard(h.handleRefreshAccount))
-	mux.HandleFunc("POST /admin/api/accounts/{account_id}/reset-stats", guard(h.handleResetStats))
-	mux.HandleFunc("GET /admin/api/status", guard(h.handleStatus))
-	mux.HandleFunc("GET /admin/api/proxies", guard(h.handleListProxies))
-	mux.HandleFunc("POST /admin/api/proxies", guard(h.handleAddProxy))
-	mux.HandleFunc("PUT /admin/api/proxies/{profile_id}", guard(h.handleUpdateProxy))
-	mux.HandleFunc("DELETE /admin/api/proxies/{profile_id}", guard(h.handleDeleteProxy))
-	mux.HandleFunc("POST /admin/api/proxies/test-current", guard(h.handleTestCurrentProxy))
-	mux.HandleFunc("POST /admin/api/proxies/{profile_id}/test", guard(h.handleTestProxy))
-	mux.HandleFunc("POST /admin/api/proxies/assign", guard(h.handleAssignProxy))
-	mux.HandleFunc("GET /admin/api/monitor", guard(h.handleMonitor))
-	mux.HandleFunc("GET /admin/api/usage", guard(h.handleUsage))
-	mux.HandleFunc("GET /admin/api/captcha/config", guard(h.handleCaptchaConfig))
-	mux.HandleFunc("POST /admin/api/captcha/submit", guard(h.handleCaptchaSubmit))
-	mux.HandleFunc("POST /admin/api/login/start", guard(h.handleLoginStart))
-	mux.HandleFunc("GET /admin/api/claim/preview", guard(h.handleClaimPreview))
-	mux.HandleFunc("POST /admin/api/claim", guard(h.handleClaim))
-	mux.HandleFunc("POST /admin/api/login/complete/{flow_id}", guard(h.handleLoginComplete))
-	mux.HandleFunc("GET /admin/api/settings", guard(h.handleGetSettings))
-	mux.HandleFunc("PUT /admin/api/settings", guard(h.handleUpdateSettings))
-	mux.HandleFunc("GET /admin/api/export", guard(h.handleExport))
-	mux.HandleFunc("POST /admin/api/import", guard(h.handleImport))
+	mux.HandleFunc("GET /admin/api/verify", guard("驗證管理密鑰", h.handleVerify))
+	mux.HandleFunc("GET /admin/api/system", guard("系統資訊", h.handleSystem))
+	mux.HandleFunc("GET /admin/api/accounts", guard("帳號列表", h.handleListAccounts))
+	mux.HandleFunc("POST /admin/api/accounts", guard("新增賬號", h.handleAddAccounts))
+	mux.HandleFunc("DELETE /admin/api/accounts", guard("刪除賬號", h.handleDeleteAccounts))
+	mux.HandleFunc("POST /admin/api/accounts/batch", guard("批量操作賬號", h.handleBatchAccounts))
+	mux.HandleFunc("PUT /admin/api/accounts/{account_id}", guard("編輯賬號", h.handleEditAccount))
+	mux.HandleFunc("POST /admin/api/accounts/{account_id}/enabled", guard("切換賬號啟用", h.handleSetEnabled))
+	mux.HandleFunc("POST /admin/api/accounts/{account_id}/archived", guard("封存賬號", h.handleSetArchived))
+	mux.HandleFunc("POST /admin/api/accounts/refresh", guard("批量更新額度", h.handleRefreshAll))
+	mux.HandleFunc("POST /admin/api/accounts/{account_id}/refresh", guard("更新賬號額度", h.handleRefreshAccount))
+	mux.HandleFunc("POST /admin/api/accounts/{account_id}/reset-stats", guard("重置賬號統計", h.handleResetStats))
+	mux.HandleFunc("GET /admin/api/status", guard("系統狀態", h.handleStatus))
+	mux.HandleFunc("GET /admin/api/proxies", guard("代理列表", h.handleListProxies))
+	mux.HandleFunc("POST /admin/api/proxies", guard("新增代理", h.handleAddProxy))
+	mux.HandleFunc("PUT /admin/api/proxies/{profile_id}", guard("編輯代理", h.handleUpdateProxy))
+	mux.HandleFunc("DELETE /admin/api/proxies/{profile_id}", guard("刪除代理", h.handleDeleteProxy))
+	mux.HandleFunc("POST /admin/api/proxies/test-current", guard("測試目前代理", h.handleTestCurrentProxy))
+	mux.HandleFunc("POST /admin/api/proxies/{profile_id}/test", guard("測試代理", h.handleTestProxy))
+	mux.HandleFunc("POST /admin/api/proxies/assign", guard("指派代理", h.handleAssignProxy))
+	mux.HandleFunc("GET /admin/api/monitor", guard("監控資訊", h.handleMonitor))
+	mux.HandleFunc("GET /admin/api/usage", guard("用量資訊", h.handleUsage))
+	mux.HandleFunc("GET /admin/api/captcha/config", guard("驗證碼設定", h.handleCaptchaConfig))
+	mux.HandleFunc("POST /admin/api/captcha/submit", guard("提交驗證碼", h.handleCaptchaSubmit))
+	mux.HandleFunc("POST /admin/api/login/start", guard("啟動賬號登入", h.handleLoginStart))
+	mux.HandleFunc("GET /admin/api/claim/preview", guard("活動套餐預覽", h.handleClaimPreview))
+	mux.HandleFunc("POST /admin/api/claim", guard("領取活動套餐", h.handleClaim))
+	mux.HandleFunc("POST /admin/api/login/complete/{flow_id}", guard("完成賬號登入", h.handleLoginComplete))
+	mux.HandleFunc("GET /admin/api/settings", guard("系統設定", h.handleGetSettings))
+	mux.HandleFunc("PUT /admin/api/settings", guard("修改系統設定", h.handleUpdateSettings))
+	mux.HandleFunc("GET /admin/api/export", guard("匯出資料", h.handleExport))
+	mux.HandleFunc("POST /admin/api/import", guard("匯入資料", h.handleImport))
+	mux.HandleFunc("GET /admin/api/logs", guard("操作日誌", h.handleListLogs))
+	mux.HandleFunc("DELETE /admin/api/logs", guard("清除操作日誌", h.handleClearLogs))
 }
 
 // apiError 对应 FastAPI 的 HTTPException(status, detail)。

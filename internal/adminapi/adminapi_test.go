@@ -776,6 +776,98 @@ func TestExportImportRoundTrip(t *testing.T) {
 // 逐段「验证一段写一段」会让中途失败留下半套生效的配置：管理员收到 400 以为
 // 整批被拒，实际前面的字段已经写进去了。改密码正是为了撤销泄露时，「以为失败
 // 但已轮换」会让人拿旧密码重试到锁死。
+func TestOperationLogsCaptureAndRedact(t *testing.T) {
+	mux, st, _ := setup(t)
+
+	// 成功操作：新增代理，URL 含帳密；日誌必須遮罩密碼
+	code, body := do(t, mux, st, http.MethodPost, "/admin/api/proxies", map[string]any{
+		"name": "warp-test",
+		"url":  "socks5h://relay-mux:supersecret@127.0.0.1:1080",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("新增代理應 200: %d %v", code, body)
+	}
+
+	// 失敗操作：非法檢查間隔 → 400，日誌應記錄 warn/failed 與錯誤訊息
+	code, _ = do(t, mux, st, http.MethodPut, "/admin/api/settings", map[string]any{
+		"claim_refresh_interval": 10,
+	})
+	if code != http.StatusBadRequest {
+		t.Fatalf("非法檢查間隔應 400: %d", code)
+	}
+
+	code, body = do(t, mux, st, http.MethodGet, "/admin/api/logs?limit=50", nil)
+	if code != http.StatusOK {
+		t.Fatalf("查詢日誌應 200: %d %v", code, body)
+	}
+	items, _ := body["items"].([]any)
+	if len(items) < 2 {
+		t.Fatalf("應至少有 2 筆日誌: %v", items)
+	}
+	foundProxy, foundSettings := false, false
+	for _, raw := range items {
+		item, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		detail := str(t, item["detail"])
+		if strings.Contains(detail, "supersecret") {
+			t.Fatalf("日誌未遮罩代理密碼: %s", detail)
+		}
+		switch str(t, item["action"]) {
+		case "新增代理":
+			foundProxy = true
+			if str(t, item["status"]) != "ok" || str(t, item["level"]) != "info" {
+				t.Fatalf("新增代理日誌狀態不符: %v", item)
+			}
+			if !strings.Contains(detail, "socks5h://relay-mux:***@127.0.0.1:1080") {
+				t.Fatalf("代理 URL 應保留帳號但遮罩密碼: %s", detail)
+			}
+		case "修改系統設定":
+			if str(t, item["status"]) == "failed" {
+				foundSettings = true
+				if str(t, item["level"]) != "warn" {
+					t.Fatalf("400 應為 warn: %v", item)
+				}
+				if !strings.Contains(str(t, item["message"]), "間隔") {
+					t.Fatalf("錯誤訊息應含詳細原因: %v", item)
+				}
+			}
+		}
+	}
+	if !foundProxy || !foundSettings {
+		t.Fatalf("日誌缺少操作: proxy=%v settings=%v items=%v", foundProxy, foundSettings, items)
+	}
+
+	// 級別篩選
+	_, body = do(t, mux, st, http.MethodGet, "/admin/api/logs?level=warn", nil)
+	filtered := body["items"].([]any)
+	if len(filtered) == 0 {
+		t.Fatal("level=warn 應有結果")
+	}
+	for _, raw := range filtered {
+		if got := str(t, raw.(map[string]any)["level"]); got != "warn" {
+			t.Fatalf("level 篩選不符: %q", got)
+		}
+	}
+
+	// 關鍵字搜尋
+	_, body = do(t, mux, st, http.MethodGet, "/admin/api/logs?q=warp-test", nil)
+	if len(body["items"].([]any)) == 0 {
+		t.Fatal("關鍵字搜尋應命中新增代理日誌")
+	}
+
+	// 清除日誌（清除本身不記入日誌）
+	code, _ = do(t, mux, st, http.MethodDelete, "/admin/api/logs", nil)
+	if code != http.StatusOK {
+		t.Fatalf("清除日誌應 200: %d", code)
+	}
+	_, body = do(t, mux, st, http.MethodGet, "/admin/api/logs", nil)
+	if len(body["items"].([]any)) != 0 {
+		t.Fatalf("清除後應無日誌: %v", body["items"])
+	}
+}
+
 func TestSettingsUpdateIsAtomic(t *testing.T) {
 	mux, st, _ := setup(t)
 	before := st.AdminKey()

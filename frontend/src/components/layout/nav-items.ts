@@ -1,6 +1,7 @@
 /* 後台導覽定義：總覽（儀表板，含原用量分析內容）／營運／設定三分組 */
 import {
   LayoutDashboard,
+  ScrollText,
   Server,
   Settings,
   ShieldCheck,
@@ -21,6 +22,7 @@ export const NAV_ITEMS: NavItem[] = [
   { href: '/admin/accounts', label: '帳號池', group: '營運', icon: Users },
   { href: '/admin/proxies', label: '代理設定', group: '營運', icon: SlidersHorizontal },
   { href: '/admin/captcha', label: '驗證中心', group: '營運', icon: ShieldCheck },
+  { href: '/admin/logs', label: '操作日誌', group: '營運', icon: ScrollText },
   { href: '/admin/settings', label: '系統設定', group: '設定', icon: Settings },
   { href: '/admin/system', label: '系統', group: '設定', icon: Server },
 ]

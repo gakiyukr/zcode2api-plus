@@ -17,6 +17,7 @@ import {
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { api, errMsg } from '@/lib/api'
+import { toastError } from '@/lib/error-detail'
 import { proxyScheme } from '@/lib/format'
 import type { EgressInfo, ProxyProfile } from '@/lib/types'
 
@@ -97,7 +98,7 @@ export function ProxiesPage() {
       toast.success(editingId ? '代理已更新' : '代理已建立')
       invalidate()
     } catch (e) {
-      toast.error('儲存失敗：' + errMsg(e))
+      toastError('儲存代理失敗', e)
     } finally {
       setSaving(false)
     }
@@ -118,7 +119,7 @@ export function ProxiesPage() {
           toast.success('代理已刪除')
           invalidate()
         } catch (e) {
-          toast.error('刪除失敗：' + errMsg(e))
+          toastError('刪除代理失敗', e)
         }
       },
     })
@@ -137,7 +138,7 @@ export function ProxiesPage() {
     } catch (e) {
       if (testSeqRef.current[p.id] !== seq) return
       setRowResults((m) => ({ ...m, [p.id]: { state: 'error', text: errMsg(e) } }))
-      toast.error('代理測試失敗：' + errMsg(e))
+      toastError('代理測試失敗', e)
     }
   }
 
@@ -156,7 +157,7 @@ export function ProxiesPage() {
       toast.success('目前線路查詢完成')
     } catch (e) {
       setCurrent({ state: 'error', text: errMsg(e) })
-      toast.error('目前線路測試失敗：' + errMsg(e))
+      toastError('目前線路測試失敗', e)
     } finally {
       setTestingCurrent(false)
     }

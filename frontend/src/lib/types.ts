@@ -89,6 +89,22 @@ export interface StatusResponse {
   quota_pool: Record<string, number>
 }
 
+export interface OperationLog {
+  id: number
+  time: string
+  level: 'info' | 'warn' | 'error' | string
+  action: string
+  target: string
+  status: 'ok' | 'failed' | string
+  message: string
+  detail: string
+}
+
+export interface OperationLogsResponse {
+  items: OperationLog[]
+  total: number
+}
+
 export interface SystemResponse {
   version: string
   commit: string
