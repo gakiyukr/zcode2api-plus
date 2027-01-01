@@ -52,7 +52,8 @@ func RetryAfterDuration(h http.Header, now time.Time) time.Duration {
 
 // IsModelOverload 判斷是否為上游模型過載（529 / 1305 / overloaded_error）。
 func IsModelOverload(status int, text string) bool {
-	return status == 529 ||
-		UpstreamBusinessCode(text) == "1305" ||
+	code := UpstreamBusinessCode(text)
+	return status == 529 || upstreamOverloadCodes[code] ||
+		ClassifyUpstreamCode(code) == "overload" ||
 		strings.Contains(strings.ToLower(text), "overloaded_error")
 }

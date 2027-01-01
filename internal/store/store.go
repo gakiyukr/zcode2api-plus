@@ -1226,13 +1226,22 @@ func (s *Store) SelectSmart(provider string, skipIDs map[string]bool, modelName 
 		}
 		bestInFlight := inFlightOf(pool[chosenIdx].ID)
 		bestExp := urgentExp[pool[chosenIdx].ID]
+		healthScore := func(a *model.Account) int {
+			if a == nil || a.ProxyURL == nil {
+				return 0
+			}
+			return proxy.HealthSnapshot(*a.ProxyURL).Score
+		}
+		bestHealth := healthScore(pool[chosenIdx])
 		for offset := 1; offset < len(pool); offset++ {
 			idx := (startIdx + offset) % len(pool)
 			cand := pool[idx]
 			cf := inFlightOf(cand.ID)
-			if cf < bestInFlight {
+			ch := healthScore(cand)
+			if cf < bestInFlight || (cf == bestInFlight && ch < bestHealth) {
 				chosenIdx = idx
 				bestInFlight = cf
+				bestHealth = ch
 				bestExp = urgentExp[cand.ID]
 				continue
 			}

@@ -138,8 +138,22 @@ func PairReasoning(body map[string]any, effort string, maxTokens int) {
 	if budget < MinThinkingBudget {
 		return
 	}
+	thinking := map[string]any{"type": "enabled", "budget_tokens": budget}
+	// GLM-5.4 支援 thinking.clear_thinking 控制是否清空前序思考鏈；
+	// 客戶端明確給定或 ZCODE_THINKING_CLEAR 覆蓋時一併透傳。
+	if orig, ok := body["thinking"].(map[string]any); ok {
+		if clear, ok := orig["clear_thinking"].(bool); ok {
+			thinking["clear_thinking"] = clear
+		}
+	}
+	switch strings.ToLower(config.ThinkingClear) {
+	case "true", "1", "always":
+		thinking["clear_thinking"] = true
+	case "false", "0", "never":
+		delete(thinking, "clear_thinking")
+	}
 	body["output_config"] = map[string]any{"effort": normalized}
-	body["thinking"] = map[string]any{"type": "enabled", "budget_tokens": budget}
+	body["thinking"] = thinking
 }
 
 // ParseBudgetTokens 從 Anthropic 形態的 thinking 物件解析 budget_tokens。

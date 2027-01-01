@@ -72,7 +72,15 @@ func (h *Handler) handleClaimPreview(w http.ResponseWriter, r *http.Request) {
 		ids = []string{v}
 	}
 	svc := claim.NewService(h.Captcha)
+	window := claim.WeekendWindow(time.Now(), 8)
 	out := []map[string]any{}
+	if !claim.ClaimWindowAllows(time.Now()) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"preview": out, "window": window,
+			"error": "非週末活動窗口（北京時間週六 00:00 → 週一 00:00），已跳過投放探測以免消耗領取資格",
+		})
+		return
+	}
 	for _, acc := range h.jwtAccounts(ids) {
 		now := time.Now()
 		if !acc.IsSelectable(now) && acc.Status == model.StatusCooling {
@@ -101,7 +109,7 @@ func (h *Handler) handleClaimPreview(w http.ResponseWriter, r *http.Request) {
 		}
 		out = append(out, entry)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"preview": out})
+	writeJSON(w, http.StatusOK, map[string]any{"preview": out, "window": window})
 }
 
 // handleClaim POST /admin/api/claim（body 可選 account_ids / plan_id）

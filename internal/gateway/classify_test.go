@@ -211,3 +211,23 @@ func TestIsZcodeSuspension(t *testing.T) {
 		}
 	}
 }
+
+func TestClassifyUpstreamCodeExtended(t *testing.T) {
+	cases := map[string]string{
+		"3008": "busy", "3009": "busy", "3010": "busy",
+		"1005": "quota", "1006": "quota", "3103": "quota", "2056": "quota", "20097": "quota",
+		"1304": "quota", "1308": "quota",
+		"1302": "rate_limit", "F010": "rate_limit", "F011": "rate_limit",
+		"1305": "overload", "1312": "overload", "529": "overloaded_error",
+		"3007": "captcha", "3012": "risk", "F001": "risk", "F008": "risk",
+		"1261": "invalid", "1000": "auth", "999999": "unknown",
+	}
+	for code, want := range cases {
+		if want == "overloaded_error" {
+			want = "overload"
+		}
+		if got := ClassifyUpstreamCode(code); got != want {
+			t.Fatalf("ClassifyUpstreamCode(%q)=%q, want %q", code, got, want)
+		}
+	}
+}

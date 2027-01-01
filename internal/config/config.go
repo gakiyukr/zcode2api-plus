@@ -35,6 +35,15 @@ func envInt(key string, def int) int {
 	return def
 }
 
+func envFloat(key string, def float64) float64 {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		if n, err := strconv.ParseFloat(v, 64); err == nil {
+			return n
+		}
+	}
+	return def
+}
+
 func envBool(key string, def bool) bool {
 	v := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
 	if v == "" {
@@ -261,6 +270,13 @@ var (
 	// DefaultEffort 是 GLM-5.3/5.4 未指定思考強度時的預設檔位（對齊 ZCode 型錄 defaultLevel=max）。
 	// 設為 off/none/disabled 可在不帶 effort 的請求上停用預設思考模板。
 	DefaultEffort = strings.TrimSpace(os.Getenv("ZCODE_DEFAULT_EFFORT"))
+	// ThinkingClear 控制 GLM-5.4 thinking.clear_thinking（true/false 強制覆蓋；空則跟隨客戶端）。
+	ThinkingClear = strings.TrimSpace(os.Getenv("ZCODE_THINKING_CLEAR"))
+	// ClaimWeekendOnly 為 true 時僅在北京時間週末窗口（週六 00:00 → 週一 00:00）
+	// 探測／領取活動套餐，避免非窗口期消耗 impression-dedup 的投放資格。
+	ClaimWeekendOnly = env("ZCODE_CLAIM_WEEKEND_ONLY", "")
+	// CaptchaCPULimitPercent 是驗證碼解題的宿主 CPU 上限（0/100=不限速）。
+	CaptchaCPULimitPercent = envFloat("ZCODE_CAPTCHA_CPU_LIMIT_PCT", 100)
 	// SessionDirect 實驗開關：true 時客戶端已是 UUID 的 session 直接沿用
 	// （對齊 magpie sessionOf），預設 false 維持跨帳號隔離的 UUID v5 派生。
 	SessionDirect = envBool("ZCODE_SESSION_DIRECT", false)

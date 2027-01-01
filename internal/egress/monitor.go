@@ -173,26 +173,32 @@ func (m *Monitor) probe(ctx context.Context, key string) {
 	}
 	client, err := clientFor(key, 15*time.Second)
 	if err != nil {
+		proxy.RecordHealth(key, false, 0, "", false)
 		HoldFor(key, probeShortHold, m.now())
 		web.Warn("egress", fmt.Sprintf("出口 %s 建立客戶端失敗，短暫隔離: %v", key, err))
 		return
 	}
+	start := m.now()
 	switch m.probeMessages(ctx, client) {
 	case probeEdgeBlocked:
+		proxy.RecordHealth(key, false, m.now().Sub(start), "", false)
 		delay := NoteEdgeBlock(key, m.now())
 		HoldFor(key, max(time.Duration(config.EdgeHoldSeconds)*time.Second, delay), m.now())
 		web.Warn("egress", fmt.Sprintf("出口 %s 匿名巡檢命中 WAF 攔截頁，熔斷並於 %g min 後複探", key, delay.Minutes()))
 		return
 	case probeUnhealthy:
+		proxy.RecordHealth(key, false, m.now().Sub(start), "", false)
 		HoldFor(key, probeShortHold, m.now())
 		web.Warn("egress", fmt.Sprintf("出口 %s 匿名巡檢不可達，短暫隔離", key))
 		return
 	}
 	if !m.probeAlicdn(ctx, client) {
+		proxy.RecordHealth(key, false, m.now().Sub(start), "", false)
 		HoldFor(key, probeShortHold, m.now())
 		web.Warn("egress", fmt.Sprintf("出口 %s 的 alicdn 連通性異常，短暫隔離", key))
 		return
 	}
+	proxy.RecordHealth(key, true, m.now().Sub(start), "", false)
 	ClearEdgeBlock(key)
 }
 

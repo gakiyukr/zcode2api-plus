@@ -67,8 +67,58 @@ var AvailableModels = []string{"glm-5.3-flash", LiveFlagshipModel}
 // 1313 公平使用；1316-1321 5小时/7天上限及子账户/企业消费上限。
 // 与瞬时限流（1302/1305）区分：上限族按「模型耗尽」换号，限流按冷却换号。
 var quotaExhaustedCodes = map[string]bool{
-	"1113": true, "1308": true, "1309": true, "1310": true, "1311": true, "1313": true,
+	"1005": true, "1113": true, "1308": true, "1309": true, "1310": true, "1311": true, "1313": true,
 	"1316": true, "1317": true, "1318": true, "1319": true, "1320": true, "1321": true,
+	// 7sen1ot/zcode2api fault.Classify 補齊的配額／套餐終止碼：
+	"1006": true, "3103": true, "2056": true, "20097": true,
+	"1304": true, "1008": true, "1314": true, "1315": true,
+}
+
+// upstreamRateLimitCodes 瞬時限流／驗證碼配額碼（走冷卻換號，不標模型耗盡）。
+var upstreamRateLimitCodes = map[string]bool{
+	"1302": true, "1303": true, "3002": true, "F010": true, "F011": true,
+}
+
+// upstreamOverloadCodes 上游過載/服務錯誤碼（與 529/overloaded_error 同族）。
+var upstreamOverloadCodes = map[string]bool{
+	"1312": true, "2007": true, "1120": true, "1230": true, "529": true,
+}
+
+// upstreamInvalidCodes 請求／上下文不合法碼；不應標記帳號故障。
+var upstreamInvalidCodes = map[string]bool{
+	"1210": true, "3001": true, "3006": true, "1261": true,
+}
+
+// upstreamRiskCodes 驗證碼風控／封禁碼族（對齊 7sen1ot 的 risk 分類）。
+var upstreamRiskCodes = map[string]bool{
+	"F001": true, "F008": true, "F014": true, "F018": true, "F019": true, "F020": true,
+}
+
+// ClassifyUpstreamCode 將上游業務碼歸入語義類別，供診斷與路由決策共用。
+// 回傳：quota / busy / rate_limit / overload / captcha / auth / risk / invalid / unknown。
+func ClassifyUpstreamCode(code string) string {
+	switch {
+	case concurrencyLimitCodes[code]:
+		return "busy"
+	case quotaExhaustedCodes[code]:
+		return "quota"
+	case code == "3007":
+		return "captcha"
+	case upstreamRateLimitCodes[code]:
+		return "rate_limit"
+	case upstreamOverloadCodes[code] || code == "1305" || code == "overloaded_error":
+		return "overload"
+	case code == "3012" || code == "upstream_risk_blocked":
+		return "risk"
+	case upstreamRiskCodes[code]:
+		return "risk"
+	case upstreamInvalidCodes[code]:
+		return "invalid"
+	case code == "1000" || code == "1001" || code == "1003":
+		return "auth"
+	default:
+		return "unknown"
+	}
 }
 
 // IsQuotaExhaustedCode 判断上游业务码是否属于额度/用量上限族。

@@ -121,3 +121,17 @@ func TestParseBudgetTokensAndInferEffort(t *testing.T) {
 		t.Fatalf("中預算應對應 high: %s %d", eff, budget)
 	}
 }
+
+func TestPairReasoningClearThinking(t *testing.T) {
+	body := map[string]any{
+		"model":         "GLM-5.4",
+		"max_tokens":    float64(131072),
+		"output_config": map[string]any{"effort": "low"},
+		"thinking":      map[string]any{"type": "enabled", "clear_thinking": true},
+	}
+	PairReasoning(body, "low", 131072)
+	th := body["thinking"].(map[string]any)
+	if th["budget_tokens"] != 8000 || th["clear_thinking"] != true {
+		t.Fatalf("clear_thinking 未透傳: %v", th)
+	}
+}

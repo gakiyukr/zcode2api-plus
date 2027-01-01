@@ -119,8 +119,9 @@ type generation struct {
 
 // Pool 有界 worker 槽位池。零值不可用，经 NewPool 构造。
 type Pool struct {
-	factory WorkerFactory
-	size    int
+	factory  WorkerFactory
+	size     int
+	Governor *CPUGovernor
 
 	// 超时语义对齐 Python BrowserWorkerPool 的同名参数。
 	startupTimeout  time.Duration
@@ -190,6 +191,10 @@ func (p *Pool) Start() error {
 		return nil
 	}
 	p.stoppedResetLocked()
+	if p.Governor == nil {
+		p.Governor = NewCPUGovernor(p.size)
+	}
+	p.Governor.Start()
 	g := &generation{
 		done:   make(chan struct{}),
 		settle: make(chan struct{}),
@@ -238,6 +243,9 @@ func (p *Pool) Start() error {
 // Stop 优雅关闭：等待在途求解完成（至多 shutdownTimeout），随后强制清场。
 // 幂等；关闭后可再次 Start（对齐 Python restart_after_stop）。
 func (p *Pool) Stop() {
+	if p.Governor != nil {
+		p.Governor.Stop()
+	}
 	if !p.teardown() {
 		return
 	}
@@ -300,6 +308,12 @@ func (p *Pool) Solve(ctx context.Context) (string, error) {
 	p.mu.Unlock()
 	if !started || g == nil {
 		return "", ErrPoolNotStarted
+	}
+	if p.Governor != nil {
+		if err := p.Governor.Acquire(ctx); err != nil {
+			return "", err
+		}
+		defer p.Governor.Release()
 	}
 
 	// 等待空闲槽位（对齐 _acquire_worker 的 queue_timeout）

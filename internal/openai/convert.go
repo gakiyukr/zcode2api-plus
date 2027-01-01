@@ -48,12 +48,17 @@ func ConvertRequest(body map[string]any) (map[string]any, error) {
 	if gateway.SupportsEffort(modelName) {
 		effort := requestReasoningEffort(body, modelName)
 		clientBudget := 0
+		clientClear := false
+		hasClear := false
 		if thinking, ok := body["thinking"].(map[string]any); ok {
 			if typ, _ := thinking["type"].(string); strings.EqualFold(typ, "enabled") {
 				clientBudget = gateway.ParseBudgetTokens(thinking)
 				if clientBudget > 0 && effort == "" {
 					effort, _ = gateway.ThinkingBudgetFromTokens(clientBudget)
 				}
+			}
+			if clear, ok := thinking["clear_thinking"].(bool); ok {
+				clientClear, hasClear = clear, true
 			}
 		}
 		if effort == "" {
@@ -66,7 +71,11 @@ func ConvertRequest(body map[string]any) (map[string]any, error) {
 					clientBudget = maxTokens - 1
 				}
 				if clientBudget >= gateway.MinThinkingBudget {
-					out["thinking"] = map[string]any{"type": "enabled", "budget_tokens": clientBudget}
+					th := map[string]any{"type": "enabled", "budget_tokens": clientBudget}
+					if hasClear {
+						th["clear_thinking"] = clientClear
+					}
+					out["thinking"] = th
 				}
 			}
 		}

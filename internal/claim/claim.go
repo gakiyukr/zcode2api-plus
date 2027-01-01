@@ -693,6 +693,10 @@ func (s *Service) AutoClaimAllPlans(acc *model.Account) []map[string]any {
 	if acc.Mode != "jwt" || acc.JWTToken == nil || *acc.JWTToken == "" {
 		return nil
 	}
+	if !ClaimWindowAllows(time.Now()) {
+		web.Warn("claim", "非週末活動窗口，跳過自動領取以免消耗投放資格")
+		return nil
+	}
 	if err := ReportActivationEvents(acc); err != "" {
 		web.Warn("claim", fmt.Sprintf("账号 %s 激活上报失败: %s", acc.Name, err))
 	}

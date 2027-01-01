@@ -78,6 +78,10 @@ type Engine struct {
 	BusyHold *StartPlanBusyHold
 	// Affinity 管理三級會話親和性路由（LRU 8192，TTL 30m），提升上游 Prompt Cache 命中率。
 	Affinity *SessionAffinity
+	// Queue 是有界請求等待佇列（1024），替代併發重試的無界計時器等待。
+	Queue *RequestQueue
+	// Budget 追蹤每帳號每模型的本地用量與每日重置額度降級。
+	Budget *ModelBudget
 
 	// BusyRetryDelays 3008/3009/3010 併發准入的重試延遲（預設 1s/2s；測試可縮短）。
 	BusyRetryDelays []time.Duration
@@ -103,6 +107,8 @@ func NewEngine(st *store.Store, cm *captcha.Manager, client *http.Client) *Engin
 		Gate:               NewStartPlanGate(),
 		BusyHold:           NewStartPlanBusyHold(),
 		Affinity:           NewSessionAffinity(DefaultAffinityMaxEntries, DefaultAffinityTTL),
+		Queue:              NewRequestQueue(DefaultMaxQueuedRequests),
+		Budget:             NewModelBudget(),
 		BusyRetryDelays:    startPlanBusyRetryDelays,
 		ReplayDelay:        DefaultReplayDelay,
 		UploadStallTimeout: DefaultUploadStallTimeout,
@@ -241,6 +247,7 @@ func (e *Engine) RunMessages(ctx context.Context, body map[string]any, incomingH
 	stream := bodyBool(body, "stream")
 	reqID := util.RandomHex(3)
 	web.Req(reqID, orDash(modelName), stream)
+	defer e.Queue.Wake()
 
 	lookupKey, bindKey := DeriveAffinityKeys(body, incomingHeaders)
 	preferredID := ""
@@ -321,6 +328,15 @@ func (e *Engine) RunMessages(ctx context.Context, body map[string]any, incomingH
 			recordFailure(failureFromError(acc, "出口處於邊緣熔斷期，跳過"))
 			continue
 		}
+		decision := e.Budget.Evaluate(acc, modelName, now)
+		if !decision.Allowed {
+			web.Warn(reqID, fmt.Sprintf("帳號 %s 跳過：%s", acc.Name, decision.Reason))
+			recordFailure(failureFromError(acc, decision.Reason))
+			continue
+		}
+		if decision.Fallback {
+			web.Warn(reqID, fmt.Sprintf("帳號 %s：%s", acc.Name, decision.Reason))
+		}
 		res := e.tryAccount(ctx, reqID, acc, body, modelName, stream, true, incomingHeaders, deliver)
 		recordFailure(res.failure)
 		if res.empty != nil {
@@ -346,13 +362,7 @@ func (e *Engine) RunMessages(ctx context.Context, body map[string]any, incomingH
 				continue
 			}
 			if firstBare429Acc != nil {
-				e.Store.Update(firstBare429Acc.Provider, firstBare429Acc.ID, func(a *model.Account) {
-					if a.Status == model.StatusCooling && a.LastError != nil && *a.LastError == Bare429ProbeReason {
-						a.Status = model.StatusActive
-						a.CoolingUntil = nil
-						a.LastError = nil
-					}
-				})
+				ClearCoolingIfCurrent(e.Store, firstBare429Acc.Provider, firstBare429Acc.ID, Bare429ProbeReason, e.wallNow())
 			}
 			web.Warn(reqID, fmt.Sprintf("連續 2 個帳號觸發無業務碼裸 429（疑似請求級限流），已恢復探路帳號並立即止損"))
 			return res.final
@@ -380,7 +390,7 @@ func (e *Engine) RunMessages(ctx context.Context, body map[string]any, incomingH
 
 	// 若全部可選帳號均回傳非串流 200 空回覆，則誠實交付最後一次空回覆
 	if lastEmpty != nil {
-		res := e.deliverJSONPayload(reqID, lastEmpty.acc, lastEmpty.contentType, lastEmpty.buffered, deliver).final
+		res := e.deliverJSONPayload(reqID, lastEmpty.acc, modelName, lastEmpty.contentType, lastEmpty.buffered, deliver).final
 		if res.Delivered && e.Affinity != nil && bindKey != "" {
 			e.Affinity.Bind(bindKey, lastEmpty.acc.ID, e.wallNow())
 		}
@@ -722,15 +732,18 @@ func (e *Engine) tryAccountWithLease(
 				continue
 			}
 			if res.retryBusy {
-				// 睡眠前主動歸還 Start Plan 槽位，避免等待期間阻塞其他併發請求；醒來隊首重取
+				// 睡眠前主動歸還 Start Plan 槽位並通知等待佇列，避免無界計時器堆積。
 				if leasePtr != nil && *leasePtr != nil {
 					(*leasePtr).Release()
 					*leasePtr = nil
 				}
-				select {
-				case <-ctx.Done():
+				e.Queue.Wake()
+				if err := e.Queue.Wait(ctx, res.busyDelay); err != nil {
+					if errors.Is(err, ErrQueueFull) {
+						web.Warn(reqID, "併發等待佇列已滿，立即換號")
+						return attemptResult{switchAccount: true, concurrencyRefused: true, failure: failureFromError(acc, ErrQueueFull.Error())}
+					}
 					return canceledResult()
-				case <-time.After(res.busyDelay):
 				}
 				if needsCaptcha && e.Gate != nil {
 					newLease, acqErr := e.Gate.Acquire(ctx, acc.ID, addrKey, true)
@@ -802,7 +815,7 @@ func (e *Engine) tryAccountWithLease(
 		// SSE 成功：前奏緩衝與交付都在同一 ctx 下完成；守衛熔斷時主動取消上游。
 		cancelOnce := sync.OnceFunc(reqCleanup)
 		defer cancelOnce()
-		return e.deliverStream(ctx, reqID, acc, contentType, resp, toolSearchRenamed, deliver, cancelOnce)
+		return e.deliverStream(ctx, reqID, acc, modelName, contentType, resp, toolSearchRenamed, deliver, cancelOnce)
 	}
 
 	// 验证码重试次数耗尽
@@ -1103,10 +1116,10 @@ func (e *Engine) handleUpstreamJSON(
 		}
 	}
 
-	return e.deliverJSONPayload(reqID, acc, contentType, buffered, deliver)
+	return e.deliverJSONPayload(reqID, acc, modelName, contentType, buffered, deliver)
 }
 
-func (e *Engine) deliverJSONPayload(reqID string, acc *model.Account, contentType string, buffered []byte, deliver DeliverFunc) attemptResult {
+func (e *Engine) deliverJSONPayload(reqID string, acc *model.Account, modelName, contentType string, buffered []byte, deliver DeliverFunc) attemptResult {
 	e.success(acc)
 	usage := NewUsageCollector(strings.Contains(contentType, "text/event-stream"))
 	usage.Feed(buffered)
@@ -1117,7 +1130,7 @@ func (e *Engine) deliverJSONPayload(reqID string, acc *model.Account, contentTyp
 		Header:      http.Header{},
 		Body:        bytes.NewReader(buffered),
 	})
-	return e.finishDelivery(reqID, acc, usage, err)
+	return e.finishDelivery(reqID, acc, modelName, usage, err)
 }
 
 // isEmptyAnthropicReply 判斷非串流 JSON 回覆是否為「含 content 陣列但無非空 text 且無 tool_use」的空回覆。
@@ -1156,7 +1169,7 @@ func isEmptyAnthropicReply(buffered []byte) bool {
 // deliverStream 交付 SSE 流式响应。首個實質內容前先緩衝前奏；此階段失敗
 // 尚未寫出 HTTP 頭，可直接換號重試。commit 之後才計入成功並啟動心跳與
 // loopGuard，首字後的斷流不再重試（避免重複拼貼）。
-func (e *Engine) deliverStream(ctx context.Context, reqID string, acc *model.Account, contentType string, resp *http.Response, restoreToolSearch bool, deliver DeliverFunc, cancel func()) attemptResult {
+func (e *Engine) deliverStream(ctx context.Context, reqID string, acc *model.Account, modelName, contentType string, resp *http.Response, restoreToolSearch bool, deliver DeliverFunc, cancel func()) attemptResult {
 	preamble, rest, hasContent, preErr := readPreamble(resp.Body, maxPreambleBytes)
 	if !hasContent {
 		_ = resp.Body.Close()
@@ -1185,17 +1198,18 @@ func (e *Engine) deliverStream(ctx context.Context, reqID string, acc *model.Acc
 		Body:        &teeReader{r: heartbeat, c: usage},
 	})
 	_ = resp.Body.Close()
-	return e.finishDelivery(reqID, acc, usage, err)
+	return e.finishDelivery(reqID, acc, modelName, usage, err)
 }
 
 // finishDelivery 交付收尾：完整交付 → 累计 usage；客户端中断 → 只记日志不累计。
-func (e *Engine) finishDelivery(reqID string, acc *model.Account, usage *UsageCollector, err error) attemptResult {
+func (e *Engine) finishDelivery(reqID string, acc *model.Account, modelName string, usage *UsageCollector, err error) attemptResult {
 	if err != nil {
 		web.ReqErr(reqID, fmt.Sprintf("流传输中断: %v", err))
 		return attemptResult{final: runResult{Delivered: true}}
 	}
 	usage.Finish()
 	got := usage.AsDict()
+	e.Budget.Record(acc.ID, modelName, got.Output, e.wallNow())
 	_ = e.Store.UpdateStats(acc.Provider, acc.ID, func(a *model.Account) bool {
 		a.AccumulateTokens(got)
 		return false
@@ -1216,6 +1230,9 @@ func (e *Engine) finishDelivery(reqID string, acc *model.Account, usage *UsageCo
 // 账号不存在时静默返回（可能已被后台删除）。
 func MarkAccount(st *store.Store, provider, id, status, errMsg string, now time.Time) {
 	now = now.Round(0)
+	if status == model.StatusCooling {
+		BumpCooldownGeneration(id)
+	}
 	st.Update(provider, id, func(acc *model.Account) {
 		acc.Status = status
 		acc.LastError = &errMsg
@@ -1229,6 +1246,7 @@ func MarkAccount(st *store.Store, provider, id, status, errMsg string, now time.
 // MarkAccountCooling 以自定义冷却时长标记账号 cooling（使用牆鐘時間）。
 func MarkAccountCooling(st *store.Store, provider, id, errMsg string, cooldown time.Duration, now time.Time) {
 	now = now.Round(0)
+	BumpCooldownGeneration(id)
 	st.Update(provider, id, func(acc *model.Account) {
 		acc.Status = model.StatusCooling
 		until := float64(now.Add(cooldown).UnixNano()) / 1e9
