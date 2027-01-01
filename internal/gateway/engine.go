@@ -204,6 +204,8 @@ type attemptResult struct {
 	retryAltCredential bool
 	empty              *emptyReply
 	final              runResult
+	// failure 記錄本次嘗試的上游/連線失敗摘要，供最終 503/429 診斷。
+	failure *accountFailure
 }
 
 // ResolveModel 解析請求模型名：若屬退役旗艦別名（如 GLM-5.3），且帳號池中無
@@ -248,6 +250,21 @@ func (e *Engine) RunMessages(ctx context.Context, body map[string]any, incomingH
 	triedNonJWT := false
 	bare429Count := 0
 	var firstBare429Acc *model.Account
+	var failures []*accountFailure
+	recordFailure := func(f *accountFailure) {
+		if f == nil {
+			return
+		}
+		for i, existing := range failures {
+			if existing.AccountID == f.AccountID {
+				failures[i] = f
+				return
+			}
+		}
+		if len(failures) < 20 {
+			failures = append(failures, f)
+		}
+	}
 
 	// 一般錯誤最多嘗試 MaxAccountAttempts 個帳號；若遇到 3008/3009/3010，
 	// 則持續換號直到全池輪完，避免單一帳號的併發拒答直接變成客戶端錯誤。
@@ -296,9 +313,11 @@ func (e *Engine) RunMessages(ctx context.Context, body map[string]any, incomingH
 				e.Affinity.EvictIfAccount(lookupKey, acc.ID)
 			}
 			web.Warn(reqID, fmt.Sprintf("帳號 %s 所屬出口處於邊緣熔斷期，跳過並嘗試其他出口", acc.Name))
+			recordFailure(failureFromError(acc, "出口處於邊緣熔斷期，跳過"))
 			continue
 		}
 		res := e.tryAccount(ctx, reqID, acc, body, modelName, stream, true, incomingHeaders, deliver)
+		recordFailure(res.failure)
 		if res.empty != nil {
 			lastEmpty = res.empty
 		}
@@ -348,6 +367,9 @@ func (e *Engine) RunMessages(ctx context.Context, body map[string]any, incomingH
 		if res.final.Delivered && e.Affinity != nil && bindKey != "" {
 			e.Affinity.Bind(bindKey, acc.ID, e.wallNow())
 		}
+		if !res.final.Delivered && res.final.Status == http.StatusServiceUnavailable {
+			return e.attachAccountDiagnostics(reqID, res.final, modelName, failures)
+		}
 		return res.final
 	}
 
@@ -361,15 +383,13 @@ func (e *Engine) RunMessages(ctx context.Context, body map[string]any, incomingH
 	}
 
 	if edgeBlocked {
-		web.Warn(reqID, "目前可用出口均處於邊緣熔斷期，拒絕請求 zcode.z.ai")
-		return errResult(http.StatusServiceUnavailable, "upstream_edge_blocked",
-			"上游邊緣防火牆已封鎖目前出口，稍後自動恢復（可在後台更換出口代理）")
+		return e.diagnosticErrorResult(reqID, http.StatusServiceUnavailable, "upstream_edge_blocked",
+			"上游邊緣防火牆已封鎖目前出口，稍後自動恢復（可在後台更換出口代理）", modelName, failures)
 	}
 
 	if concurrencyRefused {
-		web.ReqErr(reqID, "所有可用帳號均遭遇上游併發限制")
-		return errResult(http.StatusTooManyRequests, "upstream_rate_limit",
-			"所有可用帳號目前均遭遇上游併發限制，請稍後重試")
+		return e.diagnosticErrorResult(reqID, http.StatusTooManyRequests, "upstream_rate_limit",
+			"所有可用帳號目前均遭遇上游併發限制，請稍後重試", modelName, failures)
 	}
 
 	if e.BusyHold != nil && e.BusyHold.Held(e.wallNow()) && !triedNonJWT {
@@ -377,14 +397,7 @@ func (e *Engine) RunMessages(ctx context.Context, body map[string]any, incomingH
 		return e.busyHeldResult()
 	}
 
-	if modelName != "" {
-		web.ReqErr(reqID, fmt.Sprintf("模型 %s 無可用帳號（未提供此模型或額度已用完）", modelName))
-		return errResult(http.StatusServiceUnavailable, "no_available_account",
-			fmt.Sprintf("模型 %s 目前無可用帳號（帳號未提供此模型或額度已用完），請在後台檢查帳號狀態", modelName))
-	}
-	web.ReqErr(reqID, "无可用账号 / 额度均已耗尽")
-	return errResult(http.StatusServiceUnavailable, "no_available_account",
-		"所有账号均不可用或额度已用完，请在后台检查账号状态")
+	return e.noAvailableResult(reqID, modelName, failures)
 }
 
 // CollectModels 聚合全部账号额度快照中的模型清单（去重、字典序）。
@@ -589,7 +602,10 @@ func (e *Engine) tryAccountWithLease(
 					web.Warn(reqID, fmt.Sprintf("验证码自动求解失败，刷新令牌重试（第 %d 次）", captchaAttempt))
 					continue
 				}
-				return attemptResult{final: e.captchaRequired(reqID, err.Error())}
+				return attemptResult{
+					final:   e.captchaRequired(reqID, err.Error()),
+					failure: failureFromError(acc, "验证码自动求解失败: "+err.Error()),
+				}
 			}
 			if token != nil {
 				verifyParam, verifyRegion = token.VerifyParam, token.Region
@@ -605,7 +621,7 @@ func (e *Engine) tryAccountWithLease(
 			}
 			e.mark(acc, model.StatusInvalid, err.Error())
 			web.Warn(reqID, fmt.Sprintf("账号 %s 凭证无效，切换下一个", acc.Name))
-			return attemptResult{switchAccount: true}
+			return attemptResult{switchAccount: true, failure: failureFromError(acc, "凭证无效: "+err.Error())}
 		}
 
 		// 每個帳號在副本上進行 ToolSearch 清洗、QueryID 計算與 NormalizeBodyFor
@@ -635,8 +651,11 @@ func (e *Engine) tryAccountWithLease(
 			if reqErr != nil {
 				cleanup()
 				web.Err(reqID, fmt.Sprintf("上游地址无效（检查 ZAI_UPSTREAM_URL）: %v", reqErr))
-				return attemptResult{final: errResult(http.StatusBadGateway, "invalid_upstream_url",
-					"上游地址配置无效，请检查 ZAI_UPSTREAM_URL")}
+				return attemptResult{
+					final: errResult(http.StatusBadGateway, "invalid_upstream_url",
+						"上游地址配置无效，请检查 ZAI_UPSTREAM_URL"),
+					failure: failureFromError(acc, "上游地址无效: "+reqErr.Error()),
+				}
 			}
 			httpReq.ContentLength = int64(len(payload))
 			for k, v := range req.Headers {
@@ -654,7 +673,7 @@ func (e *Engine) tryAccountWithLease(
 			if wasStalled {
 				e.closeIdleForAccount(acc)
 				web.Warn(reqID, fmt.Sprintf("帳號 %s 上游請求體上傳流控停滯逾時，驅逐閒置連線並切換帳號", acc.Name))
-				sendAttempted = attemptResult{switchAccount: true}
+				sendAttempted = attemptResult{switchAccount: true, failure: failureFromError(acc, "请求体上传流控停滞超时")}
 				sendFailed = true
 				break
 			}
@@ -678,7 +697,7 @@ func (e *Engine) tryAccountWithLease(
 			}
 			e.mark(acc, model.StatusCooling, "连接失败: "+doErr.Error())
 			web.Warn(reqID, fmt.Sprintf("账号 %s 连接失败，切换下一个", acc.Name))
-			sendAttempted = attemptResult{switchAccount: true}
+			sendAttempted = attemptResult{switchAccount: true, failure: failureFromError(acc, "连接失败: "+doErr.Error())}
 			sendFailed = true
 			break
 		}
@@ -718,9 +737,15 @@ func (e *Engine) tryAccountWithLease(
 						var waitErr *GateWaitError
 						if errors.As(acqErr, &waitErr) {
 							web.Warn(reqID, waitErr.Error())
-							return attemptResult{final: errResult(http.StatusTooManyRequests, "rate_limit_error", waitErr.Error())}
+							return attemptResult{
+								final:   errResult(http.StatusTooManyRequests, "rate_limit_error", waitErr.Error()),
+								failure: failureFromError(acc, waitErr.Error()),
+							}
 						}
-						return attemptResult{final: errResult(http.StatusTooManyRequests, "rate_limit_error", acqErr.Error())}
+						return attemptResult{
+							final:   errResult(http.StatusTooManyRequests, "rate_limit_error", acqErr.Error()),
+							failure: failureFromError(acc, acqErr.Error()),
+						}
 					}
 					if leasePtr != nil {
 						*leasePtr = newLease
@@ -749,7 +774,10 @@ func (e *Engine) tryAccountWithLease(
 				}
 				e.bumpFail(acc)
 				web.ReqErr(reqID, fmt.Sprintf("上游回應體讀取失敗（帳號 %s）", acc.Name))
-				return attemptResult{final: errResult(http.StatusBadGateway, "upstream_error", textPreview(err.Error()))}
+				return attemptResult{
+					final:   errResult(http.StatusBadGateway, "upstream_error", textPreview(err.Error())),
+					failure: failureFromError(acc, "上游回應體讀取失敗: "+err.Error()),
+				}
 			}
 			if toolSearchRenamed {
 				buffered = RestoreToolSearchJSON(buffered)
@@ -774,7 +802,10 @@ func (e *Engine) tryAccountWithLease(
 
 	// 验证码重试次数耗尽
 	if needsCaptcha {
-		return attemptResult{final: e.captchaRequired(reqID, "验证码重试次数已耗尽")}
+		return attemptResult{
+			final:   e.captchaRequired(reqID, "验证码重试次数已耗尽"),
+			failure: failureFromError(acc, "验证码重试次数已耗尽"),
+		}
 	}
 	return attemptResult{switchAccount: true}
 }
@@ -812,6 +843,7 @@ func (e *Engine) handleUpstreamError(
 		return attemptResult{switchAccount: true}
 	}
 	text := string(body)
+	upstreamFailure := failureFromUpstream(acc, resp.StatusCode, text)
 
 	// 1) 验证码挑战（响应头 / code=3007 / F001 与文本仅限 400/403）
 	if needsCaptcha && IsCaptchaError(text, resp.StatusCode, resp.Header) {
@@ -827,7 +859,7 @@ func (e *Engine) handleUpstreamError(
 			if hasCaptchaChallengeHeader(resp.Header) {
 				detail = "上游持续返回验证码挑战"
 			}
-			return attemptResult{final: e.captchaRequired(reqID, detail)}
+			return attemptResult{final: e.captchaRequired(reqID, detail), failure: upstreamFailure}
 		}
 		return attemptResult{retryCaptcha: true}
 	}
@@ -843,6 +875,7 @@ func (e *Engine) handleUpstreamError(
 		return attemptResult{
 			switchAccount: true,
 			edgeBlocked:   true,
+			failure:       upstreamFailure,
 			final: errResult(http.StatusServiceUnavailable, "upstream_edge_blocked",
 				"上游邊緣防火牆已封鎖目前出口，稍後自動恢復（可在後台更換出口代理）"),
 		}
@@ -856,7 +889,7 @@ func (e *Engine) handleUpstreamError(
 		hold, reason := RestrictedCooldown(resp.StatusCode, text)
 		MarkAccountCooling(e.Store, acc.Provider, acc.ID, reason, hold, e.wallNow())
 		web.Warn(reqID, fmt.Sprintf("账号 %s 被上游风控限制（3012，%s），冷却 %d s 后重试", acc.Name, reason, int(hold.Seconds())))
-		return attemptResult{switchAccount: true}
+		return attemptResult{switchAccount: true, failure: upstreamFailure}
 	}
 
 	// 2) 鉴权失败是强信号（JWT 上游为裸 401 空 body；api.z.ai 为 type=1000/1001/1003）
@@ -868,7 +901,7 @@ func (e *Engine) handleUpstreamError(
 		}
 		e.mark(acc, model.StatusInvalid, fmt.Sprintf("鉴权失败 HTTP %d", resp.StatusCode))
 		web.Warn(reqID, fmt.Sprintf("账号 %s 鉴权失败 %d，切换下一个", acc.Name, resp.StatusCode))
-		return attemptResult{switchAccount: true}
+		return attemptResult{switchAccount: true, failure: upstreamFailure}
 	}
 
 	// 3) 402 → 该模型耗尽
@@ -880,7 +913,7 @@ func (e *Engine) handleUpstreamError(
 		e.markModelExhausted(acc, modelName, fmt.Sprintf("%s 額度已用完", OrCurrent(modelName)))
 		web.Warn(reqID, fmt.Sprintf("账号 %s 的 %s 額度用完，切換下一個", acc.Name, OrCurrent(modelName)))
 		e.fireRefresh(acc)
-		return attemptResult{switchAccount: true}
+		return attemptResult{switchAccount: true, failure: upstreamFailure}
 	}
 
 	// 4) 429 且 code∈{3008,3009,3010}：併發准入限制，帳號仍可用，先於持槽期回報閘門再交由外層釋槽睡眠重試
@@ -897,19 +930,19 @@ func (e *Engine) handleUpstreamError(
 		}
 		if needsCaptcha && e.BusyHold != nil && e.BusyHold.Held(e.wallNow()) {
 			web.Warn(reqID, fmt.Sprintf("Start Plan 觸發 BUSY_N hold，暫停發送 %d s", e.BusyHold.RetryAfter(e.wallNow())))
-			return attemptResult{final: e.busyHeldResult()}
+			return attemptResult{final: e.busyHeldResult(), failure: upstreamFailure}
 		}
 		if busyAttempt < len(e.BusyRetryDelays) {
 			delay := e.BusyRetryDelays[busyAttempt]
 			web.Warn(reqID, fmt.Sprintf("模型併發准入受限，先歸還槽位並於 %g s 後同號重試", delay.Seconds()))
-			return attemptResult{retryBusy: true, busyDelay: delay}
+			return attemptResult{retryBusy: true, busyDelay: delay, failure: upstreamFailure}
 		}
 		if !altCredential && e.canDegrade(acc) {
 			web.Warn(reqID, fmt.Sprintf("模型併發准入持續受限（帳號 %s），改用同號 Coding Plan 通道", acc.Name))
-			return attemptResult{retryAltCredential: true}
+			return attemptResult{retryAltCredential: true, failure: upstreamFailure}
 		}
 		web.Warn(reqID, fmt.Sprintf("帳號 %s 持續併發受限，換下一個帳號", acc.Name))
-		return attemptResult{switchAccount: true, concurrencyRefused: true}
+		return attemptResult{switchAccount: true, concurrencyRefused: true, failure: upstreamFailure}
 	}
 
 	// 5) 429：官方用量上限码族 → 该模型耗尽；無業務碼裸 429 → 交由 RunMessages 雙號探測止損；其餘瞬時限流 → 冷卻
@@ -922,7 +955,7 @@ func (e *Engine) handleUpstreamError(
 			e.markModelExhausted(acc, modelName, fmt.Sprintf("%s 額度/用量上限已達", OrCurrent(modelName)))
 			web.Warn(reqID, fmt.Sprintf("账号 %s 的 %s 觸發用量上限，切換下一個", acc.Name, OrCurrent(modelName)))
 			e.fireRefresh(acc)
-			return attemptResult{switchAccount: true}
+			return attemptResult{switchAccount: true, failure: upstreamFailure}
 		}
 		if IsBare429(resp.StatusCode, text, resp.Header) {
 			msg := text
@@ -932,15 +965,16 @@ func (e *Engine) handleUpstreamError(
 			return attemptResult{
 				switchAccount: true,
 				bare429:       true,
+				failure:       upstreamFailure,
 				final: runResult{
 					Status: resp.StatusCode,
-					Body:   passthroughBodyWithType(msg, "upstream_rate_limit"),
+					Body:   withAccountInErrorBody(passthroughBodyWithType(msg, "upstream_rate_limit"), acc),
 				},
 			}
 		}
 		e.mark(acc, model.StatusCooling, "上游限流 HTTP 429")
 		web.Warn(reqID, fmt.Sprintf("账号 %s 被限流 429，切换下一个", acc.Name))
-		return attemptResult{switchAccount: true}
+		return attemptResult{switchAccount: true, failure: upstreamFailure}
 	}
 
 	// 6) 503 → 冷却换号
@@ -952,16 +986,19 @@ func (e *Engine) handleUpstreamError(
 		e.bumpFail(acc)
 		e.mark(acc, model.StatusCooling, "上游服務不可用 HTTP 503")
 		web.Warn(reqID, fmt.Sprintf("账号 %s 上游返回 503，進入冷卻並切換下一個", acc.Name))
-		return attemptResult{switchAccount: true}
+		return attemptResult{switchAccount: true, failure: upstreamFailure}
 	}
 
 	// 7) 其余错误：非已知信号，不做账号状态推断，直接原样继承上游响应
 	e.bumpFail(acc)
 	web.ReqErr(reqID, fmt.Sprintf("上游错误 HTTP %d（账号 %s）", resp.StatusCode, acc.Name))
-	return attemptResult{final: runResult{
-		Status: resp.StatusCode,
-		Body:   passthroughBodyWithType(text, "upstream_error"),
-	}}
+	return attemptResult{
+		failure: upstreamFailure,
+		final: runResult{
+			Status: resp.StatusCode,
+			Body:   passthroughBodyWithType(text, "upstream_error"),
+		},
+	}
 }
 
 // handleUpstreamJSON 处理 HTTP 200 且 content-type 为 JSON 的响应：
@@ -988,7 +1025,7 @@ func (e *Engine) handleUpstreamJSON(
 		e.markModelExhausted(acc, modelName, fmt.Sprintf("%s 每日額度已用完", OrCurrent(modelName)))
 		web.Warn(reqID, fmt.Sprintf("帳號 %s 的 %s 每日額度用完，切換下一個", acc.Name, OrCurrent(modelName)))
 		e.fireRefresh(acc)
-		return attemptResult{switchAccount: true}
+		return attemptResult{switchAccount: true, failure: failureFromUpstream(acc, http.StatusOK, text)}
 
 	case needsCaptcha && code == "3007":
 		if skippedCaptcha {
@@ -999,27 +1036,34 @@ func (e *Engine) handleUpstreamJSON(
 		e.Captcha.InvalidateForAddr(addrKey)
 		web.Warn(reqID, fmt.Sprintf("帳號 %s 驗證碼失效，刷新重試（第 %d 次）", acc.Name, captchaAttempt+1))
 		if captchaAttempt+1 >= MaxCaptchaRetries {
-			return attemptResult{final: e.captchaRequired(reqID, "上游連續拒絕驗證碼")}
+			return attemptResult{final: e.captchaRequired(reqID, "上游連續拒絕驗證碼"), failure: failureFromUpstream(acc, http.StatusOK, text)}
 		}
 		return attemptResult{retryCaptcha: true}
 
 	case code != "" && code != "0":
 		e.bumpFail(acc)
 		web.ReqErr(reqID, fmt.Sprintf("上游業務錯誤 code=%s（帳號 %s）", code, acc.Name))
-		return attemptResult{final: runResult{
-			Status: http.StatusBadGateway,
-			Body: map[string]any{"error": map[string]any{
-				"message": MessageFromJSON(text, buffered),
-				"type":    "upstream_error",
-				"code":    code,
-			}},
-		}}
+		f := failureFromUpstream(acc, http.StatusOK, text)
+		return attemptResult{
+			failure: f,
+			final: runResult{
+				Status: http.StatusBadGateway,
+				Body: withAccountInErrorBody(map[string]any{"error": map[string]any{
+					"message": MessageFromJSON(text, buffered),
+					"type":    "upstream_error",
+					"code":    code,
+				}}, acc),
+			},
+		}
 
 	case IsRefusedEnvelope(buffered):
 		// 上游靜默版本拒絕空信封：不記帳號失敗、不換號空轉，直接回報客戶端版本異常
 		web.ReqErr(reqID, fmt.Sprintf("上游返回靜默空拒絕信封（帳號 %s，客戶端版本 %s 疑似過舊）", acc.Name, config.ZcodeClientVersion))
-		return attemptResult{final: errResult(http.StatusBadGateway, "upstream_version_refused",
-			fmt.Sprintf("上游靜默拒絕請求（返回空信封，客戶端版本 %s 疑似過舊，請設定 ZCODE_CLIENT_VERSION 或更新本機 ZCode 客戶端）", config.ZcodeClientVersion))}
+		return attemptResult{
+			failure: failureFromError(acc, "上游返回靜默空拒絕信封（疑似客戶端版本過舊）"),
+			final: errResult(http.StatusBadGateway, "upstream_version_refused",
+				fmt.Sprintf("上游靜默拒絕請求（返回空信封，帳號 %s，客戶端版本 %s 疑似過舊，請設定 ZCODE_CLIENT_VERSION 或更新本機 ZCode 客戶端）", acc.Name, config.ZcodeClientVersion)),
+		}
 
 	case stream:
 		e.bumpFail(acc)
@@ -1033,6 +1077,7 @@ func (e *Engine) handleUpstreamJSON(
 		web.Warn(reqID, fmt.Sprintf("帳號 %s 回傳空回覆（無 text/tool_use），切換下一個帳號重試", acc.Name))
 		return attemptResult{
 			switchAccount: true,
+			failure:       failureFromError(acc, "上游回傳空回覆（無 text/tool_use）"),
 			empty:         &emptyReply{acc: acc, contentType: contentType, buffered: buffered},
 		}
 	}
@@ -1099,7 +1144,7 @@ func (e *Engine) deliverStream(ctx context.Context, reqID string, acc *model.Acc
 			return canceledResult()
 		}
 		web.Warn(reqID, fmt.Sprintf("帳號 %s 的串流在首個實質內容前結束，丟棄前奏並換號重試", acc.Name))
-		return attemptResult{switchAccount: true}
+		return attemptResult{switchAccount: true, failure: failureFromError(acc, "流式响应在首个实质内容前结束")}
 	}
 
 	e.success(acc)
@@ -1386,6 +1431,14 @@ func MessageFromJSON(text string, raw []byte) string {
 		for _, key := range []string{"msg", "message"} {
 			if s, ok := payload[key].(string); ok && s != "" {
 				return s
+			}
+		}
+		// 部分上游把錯誤包在 error 物件內（{"error":{"message":"..."}}）。
+		if errObj, ok := payload["error"].(map[string]any); ok {
+			for _, key := range []string{"message", "msg"} {
+				if s, ok := errObj[key].(string); ok && s != "" {
+					return s
+				}
 			}
 		}
 	}
