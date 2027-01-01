@@ -328,7 +328,7 @@ var (
 
 	// AppVersion 供 /meta 与后台展示；-go 后缀标识运行时版本。
 	// Release 建置會以 -ldflags -X 注入 tag 版本。
-	AppVersion = "2.9.1-go"
+	AppVersion = "2.10.0-go"
 	// Commit 是建置時注入的 git commit 短 SHA；本機 go build 留空。
 	Commit = ""
 )
