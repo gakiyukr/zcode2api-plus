@@ -115,6 +115,7 @@ sudo ./deploy/manage.sh docker-install         # Docker（未驗證）
 | `ZCODE_START_BUSY_HOLD_N` | 5 | Start Plan 進程級 hold 門檻：1s 重試仍被 3008/3009/3010 拒絕的次數 |
 | `ZCODE_START_BUSY_WINDOW_SECONDS` | 60 | Start Plan hold 計數窗口（秒） |
 | `ZCODE_START_BUSY_HOLD_SECONDS` | 180 | Start Plan hold 持續秒數；hold 期間只暫停免費 JWT 通道，API Key 不受影響 |
+| `ZCODE_DEFAULT_EFFORT` | `max` | GLM-5.3/5.4 未指定思考強度時的預設檔位；`off`/`none`/`disabled` 停用預設思考注入。effort 會自動配對 `thinking.budget_tokens`（low 8000 / high 16000 / max 32000，受 `max_tokens-1` 限制） |
 
 訪客提交的邀請碼存於數據庫（後台「設置」頁可改），不走環境變量。
 

@@ -136,3 +136,17 @@ func TestNormalizeBodySystemInjection(t *testing.T) {
 		t.Fatal("非 JWT 账号不应注入 system")
 	}
 }
+
+func TestNormalizeThinkingPairsBudget(t *testing.T) {
+	body := map[string]any{
+		"model":         "GLM-5.4",
+		"max_tokens":    float64(131072),
+		"output_config": map[string]any{"effort": "medium"},
+	}
+	NormalizeBodyFor(body, false, "", "")
+	output := body["output_config"].(map[string]any)
+	thinking := body["thinking"].(map[string]any)
+	if output["effort"] != "high" || thinking["type"] != "enabled" || thinking["budget_tokens"] != 16000 {
+		t.Fatalf("effort 與 budget_tokens 未成對: %v / %v", output, thinking)
+	}
+}

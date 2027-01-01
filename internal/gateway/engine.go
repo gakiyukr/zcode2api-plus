@@ -33,6 +33,11 @@ import (
 // 熔斷表由 egress 套件持有，匿名巡檢與真實請求共用同一份狀態。
 func HoldEdgeFor(addrKey string, duration time.Duration, now time.Time) {
 	egress.HoldFor(addrKey, duration, now)
+	if duration > 0 {
+		egress.NoteEdgeBlock(addrKey, now)
+	} else {
+		egress.ClearEdgeBlock(addrKey)
+	}
 }
 
 // EdgeHeldFor 判斷指定出口目前是否處於邊緣熔斷期。
@@ -942,6 +947,22 @@ func (e *Engine) handleUpstreamError(
 			return attemptResult{retryAltCredential: true, failure: upstreamFailure}
 		}
 		web.Warn(reqID, fmt.Sprintf("帳號 %s 持續併發受限，換下一個帳號", acc.Name))
+		return attemptResult{switchAccount: true, concurrencyRefused: true, failure: upstreamFailure}
+	}
+
+	// 4.5) 模型過載（529 / 1305 / overloaded_error）：優先遵循上游 Retry-After-ms /
+	// Retry-After（秒或 HTTP-date），歸還槽位後同號重試；耗盡重試則換號。
+	if IsModelOverload(resp.StatusCode, text) {
+		delay := RetryAfterDuration(resp.Header, e.wallNow())
+		if delay <= 0 {
+			delay = e.BusyRetryDelays[min(busyAttempt, len(e.BusyRetryDelays)-1)]
+		}
+		if busyAttempt < len(e.BusyRetryDelays) {
+			web.Warn(reqID, fmt.Sprintf("帳號 %s 模型過載（HTTP %d / %s），%g s 後同號重試",
+				acc.Name, resp.StatusCode, UpstreamBusinessCode(text), delay.Seconds()))
+			return attemptResult{retryBusy: true, busyDelay: delay, failure: upstreamFailure}
+		}
+		web.Warn(reqID, fmt.Sprintf("帳號 %s 持續模型過載，換下一個帳號", acc.Name))
 		return attemptResult{switchAccount: true, concurrencyRefused: true, failure: upstreamFailure}
 	}
 

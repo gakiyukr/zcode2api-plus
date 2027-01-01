@@ -363,8 +363,8 @@ data: {"type":"message_stop"}
 		t.Fatalf("数据 chunk 应为 3 个，实际 %d", len(chunks))
 	}
 	delta := chunks[1]["choices"].([]any)[0].(map[string]any)["delta"].(map[string]any)
-	if delta["reasoning_content"] != "嗯" {
-		t.Fatalf("thinking_delta 应转为 reasoning_content: %v", delta)
+	if delta["reasoning_content"] != "嗯" || delta["reasoning"] != "嗯" {
+		t.Fatalf("thinking_delta 应同时转为 reasoning_content 与 reasoning: %v", delta)
 	}
 	if _, ok := delta["content"]; ok {
 		t.Fatalf("thinking chunk 不应带 content: %v", delta)

@@ -90,3 +90,21 @@ func TestProbeHoldsEdgeOnWAFPage(t *testing.T) {
 		t.Fatal("405 + WAF 特徵頁應提前熔斷出口")
 	}
 }
+
+func TestEdgeBlockProbeBackoff(t *testing.T) {
+	HoldFor("edge-backoff-test", -time.Second, time.Now())
+	ClearEdgeBlock("edge-backoff-test")
+	now := time.Now()
+	d1 := NoteEdgeBlock("edge-backoff-test", now)
+	d2 := NoteEdgeBlock("edge-backoff-test", now)
+	if d1 < 48*time.Second || d1 > 72*time.Second || d2 <= d1 {
+		t.Fatalf("指數退避不符: d1=%v d2=%v", d1, d2)
+	}
+	if NextEdgeProbe("edge-backoff-test").IsZero() {
+		t.Fatal("應記錄下次探測時間")
+	}
+	ClearEdgeBlock("edge-backoff-test")
+	if !NextEdgeProbe("edge-backoff-test").IsZero() {
+		t.Fatal("清除後不應有退避狀態")
+	}
+}

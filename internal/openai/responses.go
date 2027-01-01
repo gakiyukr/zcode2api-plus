@@ -47,12 +47,21 @@ func ConvertResponsesRequest(body map[string]any) (map[string]any, error) {
 		out["system"] = []any{map[string]any{"type": "text", "text": inst}}
 	}
 
-	// reasoning.effort → output_config.effort（§5.8 契约），依模型歸一化為上游檔位
-	if reasoning, ok := body["reasoning"].(map[string]any); ok {
-		if effort, ok := reasoning["effort"].(string); ok && effort != "" && gateway.SupportsEffort(modelName) {
-			if normalized := gateway.NormalizeEffort(modelName, effort); normalized != "" {
-				out["output_config"] = map[string]any{"effort": normalized}
-			}
+	// reasoning.effort → 成對的 output_config.effort + thinking.budget_tokens
+	maxTokens := 0
+	if mt, ok := body["max_tokens"].(float64); ok && mt > 0 {
+		maxTokens = int(mt)
+	}
+	if gateway.SupportsEffort(modelName) {
+		effort := ""
+		if reasoning, ok := body["reasoning"].(map[string]any); ok {
+			effort, _ = reasoning["effort"].(string)
+		}
+		if effort == "" {
+			effort = gateway.DefaultEffortFor(modelName)
+		}
+		if normalized := gateway.NormalizeEffort(modelName, effort); normalized != "" {
+			gateway.PairReasoning(out, normalized, maxTokens)
 		}
 	}
 

@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
@@ -99,5 +100,24 @@ func TestSessionAffinity_ThreeTierKeysAndLRUEviction(t *testing.T) {
 	}
 	if big.Len() != 16 {
 		t.Fatalf("容量應嚴格受限於 16，實際: %d", big.Len())
+	}
+}
+
+func TestDeriveAffinityKeysMetadataUserIDJSON(t *testing.T) {
+	body := map[string]any{
+		"metadata": map[string]any{
+			"user_id": `{"session_id":"sess-abc","account_uuid":"x"}`,
+		},
+	}
+	lk, bk := DeriveAffinityKeys(body, nil)
+	if lk == "" || lk != bk {
+		t.Fatalf("應從 metadata.user_id JSON 提取 session_id: %q / %q", lk, bk)
+	}
+	if !strings.Contains(lk, "m:anon:sess-abc") {
+		t.Fatalf("affinity 鍵未使用 session_id: %q", lk)
+	}
+	plain := map[string]any{"metadata": map[string]any{"user_id": "plain-user"}}
+	if lk2, _ := DeriveAffinityKeys(plain, nil); !strings.Contains(lk2, "plain-user") {
+		t.Fatalf("非 JSON user_id 應原樣使用: %q", lk2)
 	}
 }

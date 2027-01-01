@@ -258,6 +258,9 @@ var (
 	// FingerprintHost 實驗開關：true 時使用宿主平台 SKU（對齊 magpie 無 computer
 	// 時的行為），預設 false 維持桌面 SKU 偽裝。
 	FingerprintHost = envBool("ZCODE_FINGERPRINT_HOST", false)
+	// DefaultEffort 是 GLM-5.3/5.4 未指定思考強度時的預設檔位（對齊 ZCode 型錄 defaultLevel=max）。
+	// 設為 off/none/disabled 可在不帶 effort 的請求上停用預設思考模板。
+	DefaultEffort = strings.TrimSpace(os.Getenv("ZCODE_DEFAULT_EFFORT"))
 	// SessionDirect 實驗開關：true 時客戶端已是 UUID 的 session 直接沿用
 	// （對齊 magpie sessionOf），預設 false 維持跨帳號隔離的 UUID v5 派生。
 	SessionDirect = envBool("ZCODE_SESSION_DIRECT", false)

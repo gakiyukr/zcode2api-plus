@@ -86,14 +86,23 @@ func NormalizeBodyForSKU(body map[string]any, needsZcodeSystem bool, device, ses
 }
 
 // normalizeThinking 把 Anthropic/OpenAI 客戶端送來的思考參數歸一到上游接受的形態。
-// 只調整已存在的參數，不主動為一般請求注入思考；Flash 模型關閉思考會讓上游 400，
+// GLM-5.3/5.4 的 output_config.effort 必須搭配 thinking.budget_tokens，
+// 只送 effort 會讓上游思考接近零；Flash 模型關閉思考會讓上游 400，
 // 因此把 thinking.type=disabled 改寫為最低檔 output_config.effort=low。
 func normalizeThinking(body map[string]any) {
 	modelName, _ := body["model"].(string)
 	if output, ok := body["output_config"].(map[string]any); ok {
 		if effort, ok := output["effort"].(string); ok {
-			if normalized := NormalizeEffort(modelName, effort); normalized != effort {
+			normalized := NormalizeEffort(modelName, effort)
+			if normalized != effort {
 				output["effort"] = normalized
+			}
+			if IsReasoningModel(modelName) && body["thinking"] == nil {
+				maxTokens := 0
+				if mt, ok := asInt(body["max_tokens"]); ok {
+					maxTokens = mt
+				}
+				PairReasoning(body, normalized, maxTokens)
 			}
 		}
 	}

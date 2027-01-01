@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"zcode2api/internal/config"
+	"zcode2api/internal/gateway"
 )
 
 func (h *Handler) handleMonitor(w http.ResponseWriter, r *http.Request) {
@@ -53,6 +54,7 @@ func (h *Handler) handleMonitor(w http.ResponseWriter, r *http.Request) {
 			"success_rate": successRate,
 			"average_qps":  averageQPS,
 		},
+		"stream_speed": gateway.StreamSpeedSnapshot(),
 		"accounts": map[string]any{
 			"total":     stats["total"],
 			"archived":  stats["archived"],

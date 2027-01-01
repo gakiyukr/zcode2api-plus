@@ -163,6 +163,10 @@ func (m *Monitor) targets() []string {
 }
 
 func (m *Monitor) probe(ctx context.Context, key string) {
+	// 邊緣封鎖期間遵循指數退避探針，避免高頻探測加重封鎖。
+	if next := NextEdgeProbe(key); !next.IsZero() && m.now().Before(next) {
+		return
+	}
 	clientFor := m.ClientFor
 	if clientFor == nil {
 		clientFor = proxy.ClientFor
@@ -175,8 +179,9 @@ func (m *Monitor) probe(ctx context.Context, key string) {
 	}
 	switch m.probeMessages(ctx, client) {
 	case probeEdgeBlocked:
-		HoldFor(key, time.Duration(config.EdgeHoldSeconds)*time.Second, m.now())
-		web.Warn("egress", fmt.Sprintf("出口 %s 匿名巡檢命中 WAF 攔截頁，提前熔斷", key))
+		delay := NoteEdgeBlock(key, m.now())
+		HoldFor(key, max(time.Duration(config.EdgeHoldSeconds)*time.Second, delay), m.now())
+		web.Warn("egress", fmt.Sprintf("出口 %s 匿名巡檢命中 WAF 攔截頁，熔斷並於 %g min 後複探", key, delay.Minutes()))
 		return
 	case probeUnhealthy:
 		HoldFor(key, probeShortHold, m.now())
@@ -186,7 +191,9 @@ func (m *Monitor) probe(ctx context.Context, key string) {
 	if !m.probeAlicdn(ctx, client) {
 		HoldFor(key, probeShortHold, m.now())
 		web.Warn("egress", fmt.Sprintf("出口 %s 的 alicdn 連通性異常，短暫隔離", key))
+		return
 	}
+	ClearEdgeBlock(key)
 }
 
 // probeMessages 以零憑證空 body 探測 messages 端點：401/400/403 均代表

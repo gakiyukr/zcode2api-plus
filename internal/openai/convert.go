@@ -30,20 +30,46 @@ func ConvertRequest(body map[string]any) (map[string]any, error) {
 		out["model"] = modelName
 	}
 
-	// reasoning_effort / reasoning.effort → output_config.effort，並依模型歸一化
-	if effort := requestReasoningEffort(body, modelName); effort != "" && gateway.SupportsEffort(modelName) {
-		if normalized := gateway.NormalizeEffort(modelName, effort); normalized != "" {
-			out["output_config"] = map[string]any{"effort": normalized}
-		}
-	}
-
 	// max_tokens / max_completion_tokens → max_tokens（两者皆缺省 8192）
+	maxTokens := 8192
 	if mt := body["max_tokens"]; mt != nil {
 		out["max_tokens"] = mt
+		maxTokens = intOf(mt, maxTokens)
 	} else if mct := body["max_completion_tokens"]; mct != nil {
 		out["max_tokens"] = mct
+		maxTokens = intOf(mct, maxTokens)
 	} else {
-		out["max_tokens"] = float64(8192)
+		out["max_tokens"] = float64(maxTokens)
+	}
+
+	// reasoning_effort / reasoning.effort / thinking.budget_tokens →
+	// 成對的 output_config.effort + thinking.budget_tokens（GLM-5.3/5.4）。
+	// 只送 effort 不送 budget_tokens 會讓上游思考接近零，必須成對下發。
+	if gateway.SupportsEffort(modelName) {
+		effort := requestReasoningEffort(body, modelName)
+		clientBudget := 0
+		if thinking, ok := body["thinking"].(map[string]any); ok {
+			if typ, _ := thinking["type"].(string); strings.EqualFold(typ, "enabled") {
+				clientBudget = gateway.ParseBudgetTokens(thinking)
+				if clientBudget > 0 && effort == "" {
+					effort, _ = gateway.ThinkingBudgetFromTokens(clientBudget)
+				}
+			}
+		}
+		if effort == "" {
+			effort = gateway.DefaultEffortFor(modelName)
+		}
+		if normalized := gateway.NormalizeEffort(modelName, effort); normalized != "" {
+			gateway.PairReasoning(out, normalized, maxTokens)
+			if clientBudget >= gateway.MinThinkingBudget {
+				if clientBudget >= maxTokens {
+					clientBudget = maxTokens - 1
+				}
+				if clientBudget >= gateway.MinThinkingBudget {
+					out["thinking"] = map[string]any{"type": "enabled", "budget_tokens": clientBudget}
+				}
+			}
+		}
 	}
 
 	// temperature / top_p 透传（存在才带）
@@ -174,6 +200,20 @@ func ConvertRequest(body map[string]any) (map[string]any, error) {
 	}
 	out["messages"] = messages
 	return out, nil
+}
+
+func intOf(v any, fallback int) int {
+	switch n := v.(type) {
+	case float64:
+		if n > 0 && n < 1e9 {
+			return int(n)
+		}
+	case int:
+		if n > 0 {
+			return n
+		}
+	}
+	return fallback
 }
 
 // requestReasoningEffort 提取 Chat 請求的思考強度：優先頂層 reasoning_effort，

@@ -85,6 +85,7 @@ func messageToOpenAI(message map[string]any) (map[string]any, []any) {
 	out := map[string]any{"role": "assistant"}
 	if reasoning != "" {
 		out["reasoning_content"] = reasoning
+		out["reasoning"] = reasoning
 	}
 	if texts != "" || len(toolCalls) == 0 {
 		if texts == "" && len(toolCalls) == 0 {

@@ -11,9 +11,11 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"zcode2api/internal/auth"
 	"zcode2api/internal/util"
+	"zcode2api/internal/web"
 )
 
 // Handler 网关 HTTP 层。
@@ -98,9 +100,11 @@ func passthroughDeliver(w http.ResponseWriter, d Delivery) error {
 	w.WriteHeader(d.StatusCode)
 
 	flusher, _ := w.(http.Flusher)
+	sink := &sseMetricsSink{m: NewStreamMetrics(time.Now())}
+	reader := io.TeeReader(d.Body, sink)
 	buf := make([]byte, 32*1024)
 	for {
-		n, err := d.Body.Read(buf)
+		n, err := reader.Read(buf)
 		if n > 0 {
 			if _, werr := w.Write(buf[:n]); werr != nil {
 				return werr
@@ -110,6 +114,10 @@ func passthroughDeliver(w http.ResponseWriter, d Delivery) error {
 			}
 		}
 		if err == io.EOF {
+			sink.Finish()
+			if tps := sink.m.TokensPerSecond(); tps > 0 {
+				web.Ok("speed", fmt.Sprintf("%.1f tok/s（%d tokens，%.0f ms）", tps, sink.m.tokens, sink.m.GenerationMs()))
+			}
 			return nil
 		}
 		if err != nil {

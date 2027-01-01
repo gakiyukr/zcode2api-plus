@@ -349,3 +349,46 @@ func TestConvertRequestReasoningEffort(t *testing.T) {
 		t.Fatalf("非 GLM 模型不應注入 output_config: %v", out["output_config"])
 	}
 }
+
+func TestConvertRequestPairsThinkingBudget(t *testing.T) {
+	out := convertInput(t, map[string]any{
+		"model":            "GLM-5.4",
+		"max_tokens":       float64(8192),
+		"reasoning_effort": "xhigh",
+	})
+	oc := out["output_config"].(map[string]any)
+	th := out["thinking"].(map[string]any)
+	if oc["effort"] != "max" || th["type"] != "enabled" || intOf(th["budget_tokens"], 0) != 8191 ||
+		intOf(out["max_tokens"], 0) != 8192 {
+		t.Fatalf("effort 與 budget_tokens 未成對: %v / %v / max_tokens=%v", oc, th, out["max_tokens"])
+	}
+
+	// max_tokens 足夠時使用 ZCode 型錄的 32000 budget，max_tokens 保持不變
+	large := convertInput(t, map[string]any{
+		"model":            "GLM-5.4",
+		"max_tokens":       float64(131072),
+		"reasoning_effort": "max",
+	})
+	if intOf(large["thinking"].(map[string]any)["budget_tokens"], 0) != 32000 ||
+		intOf(large["max_tokens"], 0) != 131072 {
+		t.Fatalf("大 max_tokens 應配 32000 budget: %v", large)
+	}
+
+	// 未指定 effort 時套用 ZCode 型錄預設 max（GLM-5.3/5.4）
+	def := convertInput(t, map[string]any{"model": "GLM-5.4"})
+	if def["output_config"].(map[string]any)["effort"] != "max" ||
+		intOf(def["thinking"].(map[string]any)["budget_tokens"], 0) != 8191 {
+		t.Fatalf("預設思考不符: %v", def)
+	}
+
+	// 明確 budget_tokens 轉為對應檔位
+	budget := convertInput(t, map[string]any{
+		"model":      "GLM-5.4",
+		"max_tokens": float64(131072),
+		"thinking":   map[string]any{"type": "enabled", "budget_tokens": float64(6000)},
+	})
+	if budget["output_config"].(map[string]any)["effort"] != "low" ||
+		intOf(budget["thinking"].(map[string]any)["budget_tokens"], 0) != 6000 {
+		t.Fatalf("預算反推檔位不符: %v", budget)
+	}
+}

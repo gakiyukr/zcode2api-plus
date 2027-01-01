@@ -7,6 +7,9 @@ import (
 	"encoding/json"
 	"io"
 	"strings"
+	"time"
+
+	"zcode2api/internal/gateway"
 )
 
 // scanSSE 逐行解析上游 SSE，把每个完整事件（event 名 + data 正文）交给 dispatch。
@@ -65,6 +68,7 @@ type sseEncoder struct {
 	inputUsage   map[string]any // message_start 的 usage（input 系）
 	outputUsage  map[string]any // message_delta 的 usage（output）
 	includeUsage bool
+	metrics      *gateway.StreamMetrics
 }
 
 // dispatch 分发一个已解析的上游事件。
@@ -76,6 +80,10 @@ func (e *sseEncoder) dispatch(event, data string) error {
 	if err := json.Unmarshal([]byte(data), &payload); err != nil {
 		return nil // 非 JSON 数据跳过（对齐引擎透传容错）
 	}
+	if e.metrics == nil {
+		e.metrics = gateway.NewStreamMetrics(time.Now())
+	}
+	e.metrics.Observe(payload, time.Now())
 
 	// 上游或代理省略 event: 行時，回退從 JSON payload 的 "type" 欄位推斷事件名稱
 	if event == "" {
@@ -169,14 +177,16 @@ func (e *sseEncoder) onContentBlockDelta(payload map[string]any) error {
 		}}}
 		return e.emit(chunk(e.id, e.model, delta, nil))
 	case "thinking_delta":
-		// Anthropic 思考增量 → OpenAI 兼容擴展 reasoning_content。
-		// 不轉發時客戶端只看得到最終 text，按可見文字計速會把思考時間
-		// 算進去（GLM-5.4 effort=max 時特別明顯）。
+		// Anthropic 思考增量 → OpenAI 兼容擴展 reasoning_content 與 reasoning
+		// （不同下游客戶端讀取的欄位不一致，兩者並發以確保相容）。
 		text, _ := deltaObj["thinking"].(string)
 		if text == "" {
 			return nil
 		}
-		return e.emit(chunk(e.id, e.model, map[string]any{"reasoning_content": text}, nil))
+		return e.emit(chunk(e.id, e.model, map[string]any{
+			"reasoning_content": text,
+			"reasoning":         text,
+		}, nil))
 	default:
 		// signature_delta 等未知增量忽略
 		return nil
@@ -200,6 +210,11 @@ func (e *sseEncoder) onMessageDelta(payload map[string]any) error {
 }
 
 func (e *sseEncoder) onMessageStop() error {
+	if e.metrics != nil {
+		if tps := e.metrics.TokensPerSecond(); tps > 0 {
+			gateway.RecordStreamSpeed(tps)
+		}
+	}
 	if e.includeUsage {
 		merged := mergeUsage(e.inputUsage, e.outputUsage)
 		data, err := marshalCompact(usageChunk(e.id, e.model, merged))

@@ -7,6 +7,7 @@ import (
 	"container/list"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"strings"
 	"sync"
 	"time"
@@ -134,6 +135,26 @@ func (a *SessionAffinity) Len() int {
 	return a.ll.Len()
 }
 
+// unwrapMetadataUserID 解析 Claude Code 的 metadata.user_id JSON 字串，
+// 從中取出 session_id / conversation_id / device_id；非 JSON 則原樣回傳。
+func unwrapMetadataUserID(raw string) string {
+	if !strings.HasPrefix(raw, "{") {
+		return raw
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		return raw
+	}
+	for _, field := range []string{"session_id", "conversation_id", "device_id"} {
+		if v, ok := parsed[field].(string); ok {
+			if s := strings.TrimSpace(v); s != "" {
+				return s
+			}
+		}
+	}
+	return raw
+}
+
 // DeriveAffinityKeys 依三級策略提取會話親和鍵（lookupKey 用於選號查詢，bindKey 用於成功後綁定）：
 //  1. 顯式會話標頭（x-session-id / x-claude-code-session-id / x-conversation-id）
 //  2. body.metadata（session_id / conversation_id / user_id）
@@ -149,14 +170,23 @@ func DeriveAffinityKeys(body map[string]any, incomingHeaders map[string]string) 
 	}
 
 	// 第二級：body["metadata"] 會話／使用者欄位
+	// Claude Code 把 session_id 包在 metadata.user_id 的 JSON 字串裡，需先解析
+	// （對齊 AutoZcoder affinity.affinity_key_from_payload）。
 	if meta, ok := body["metadata"].(map[string]any); ok {
 		for _, field := range []string{"session_id", "conversation_id", "user_id"} {
-			if v, ok := meta[field].(string); ok {
-				if trimmed := strings.TrimSpace(v); trimmed != "" {
-					k := "m:" + scope + ":" + trimmed
-					return k, k
-				}
+			v, ok := meta[field].(string)
+			if !ok {
+				continue
 			}
+			trimmed := strings.TrimSpace(v)
+			if trimmed == "" {
+				continue
+			}
+			if field == "user_id" {
+				trimmed = unwrapMetadataUserID(trimmed)
+			}
+			k := "m:" + scope + ":" + trimmed
+			return k, k
 		}
 	}
 

@@ -107,3 +107,13 @@ func TestDiagnosticErrorResultIncludesUpstreamFailure(t *testing.T) {
 		t.Fatalf("error.accounts 應包含上游錯誤: %+v", body["accounts"])
 	}
 }
+
+func TestRedactSecretsStructuredAndKnown(t *testing.T) {
+	got := sanitizeDiagText(`{"error":{"message":"bad jwt eyJhbGciOiJ9","api_key":"sk-secret-123","tokens":42}}`, 300, "eyJhbGciOiJ9")
+	if strings.Contains(got, "sk-secret-123") || strings.Contains(got, "eyJhbGciOiJ9") {
+		t.Fatalf("憑證未遮罩: %s", got)
+	}
+	if !strings.Contains(got, "[REDACTED]") || !strings.Contains(got, `"tokens":42`) {
+		t.Fatalf("結構化遮罩不符: %s", got)
+	}
+}

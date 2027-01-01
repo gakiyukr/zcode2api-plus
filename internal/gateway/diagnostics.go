@@ -1,8 +1,10 @@
 package gateway
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"regexp"
 	"sort"
 	"strings"
@@ -38,15 +40,94 @@ type accountDiagnostic struct {
 	Reason         string   `json:"reason,omitempty"`
 }
 
-var urlCredRE = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@\s]+@`)
+var (
+	urlCredRE    = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@\s]+@`)
+	diagKeySepRE = regexp.MustCompile(`[^a-z0-9]+`)
+)
 
-// sanitizeDiagText 清洗上游/帳號錯誤文字：移除 URL 憑證、壓平換行並截斷。
-func sanitizeDiagText(s string, max int) string {
+// RedactSecrets 移除已知憑證字串與 URL 使用者資訊，避免上游原文回傳給下游。
+func RedactSecrets(text string, secrets []string) string {
+	for _, secret := range secrets {
+		if len(secret) >= 8 {
+			text = strings.ReplaceAll(text, secret, "[REDACTED]")
+		}
+	}
+	return urlCredRE.ReplaceAllString(text, "${1}<redacted>@")
+}
+
+// redactDiagValue 遞迴遮罩敏感鍵值（對齊 7sen1ot/zcode2api 的 FailureDetail）。
+func redactDiagValue(value any, secrets []string) any {
+	switch v := value.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		for key, item := range v {
+			name := diagKeySepRE.ReplaceAllString(strings.ToLower(key), "")
+			sensitive := (strings.Contains(name, "token") && !strings.Contains(name, "tokens")) ||
+				strings.Contains(name, "password") || strings.Contains(name, "secret") ||
+				strings.Contains(name, "cookie") || strings.Contains(name, "authorization") ||
+				strings.Contains(name, "apikey") || strings.Contains(name, "verifyparam")
+			if sensitive {
+				out[key] = "[REDACTED]"
+			} else {
+				out[key] = redactDiagValue(item, secrets)
+			}
+		}
+		return out
+	case []any:
+		out := make([]any, len(v))
+		for i, item := range v {
+			out[i] = redactDiagValue(item, secrets)
+		}
+		return out
+	case string:
+		return RedactSecrets(v, secrets)
+	default:
+		return value
+	}
+}
+
+// accountSecrets 收集帳號憑證與代理 URL 密碼，供診斷文字遮罩。
+func accountSecrets(acc *model.Account) []string {
+	var secrets []string
+	if acc == nil {
+		return secrets
+	}
+	if acc.JWTToken != nil && strings.TrimSpace(*acc.JWTToken) != "" {
+		secrets = append(secrets, *acc.JWTToken)
+	}
+	if acc.APIKey != nil && strings.TrimSpace(*acc.APIKey) != "" {
+		secrets = append(secrets, *acc.APIKey)
+	}
+	if acc.ProxyURL != nil {
+		if u, err := url.Parse(*acc.ProxyURL); err == nil && u.User != nil {
+			if pass, ok := u.User.Password(); ok && pass != "" {
+				secrets = append(secrets, pass)
+			}
+			if user := u.User.Username(); user != "" {
+				secrets = append(secrets, user)
+			}
+		}
+	}
+	return secrets
+}
+
+// sanitizeDiagText 清洗上游/帳號錯誤文字：JSON 結構遞迴遮罩敏感鍵、移除已知
+// 憑證與 URL 憑證、壓平換行並截斷。
+func sanitizeDiagText(s string, max int, secrets ...string) string {
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return ""
 	}
-	s = urlCredRE.ReplaceAllString(s, "${1}<redacted>@")
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(s), &payload); err == nil {
+		if redacted := redactDiagValue(payload, secrets); redacted != nil {
+			if b, err := json.Marshal(redacted); err == nil {
+				s = string(b)
+			}
+		}
+	} else {
+		s = RedactSecrets(s, secrets)
+	}
 	s = strings.Join(strings.Fields(s), " ")
 	if max > 0 && utf8.RuneCountInString(s) > max {
 		r := []rune(s)
@@ -59,6 +140,7 @@ func failureFromUpstream(acc *model.Account, status int, text string) *accountFa
 	if acc == nil {
 		return nil
 	}
+	secrets := accountSecrets(acc)
 	msg := MessageFromJSON(text, []byte(text))
 	if strings.TrimSpace(msg) == "" && status > 0 {
 		msg = http.StatusText(status)
@@ -69,7 +151,7 @@ func failureFromUpstream(acc *model.Account, status int, text string) *accountFa
 		Mode:           acc.Mode,
 		UpstreamStatus: status,
 		UpstreamCode:   UpstreamBusinessCode(text),
-		UpstreamError:  sanitizeDiagText(msg, 300),
+		UpstreamError:  sanitizeDiagText(msg, 300, secrets...),
 	}
 }
 
@@ -81,7 +163,7 @@ func failureFromError(acc *model.Account, msg string) *accountFailure {
 		AccountID:     acc.ID,
 		AccountName:   acc.Name,
 		Mode:          acc.Mode,
-		UpstreamError: sanitizeDiagText(msg, 300),
+		UpstreamError: sanitizeDiagText(msg, 300, accountSecrets(acc)...),
 	}
 }
 
@@ -185,7 +267,7 @@ func (e *Engine) buildAccountDiagnostics(modelName string, failures []*accountFa
 		}
 		lastErr := ""
 		if acc.LastError != nil {
-			lastErr = sanitizeDiagText(*acc.LastError, 300)
+			lastErr = sanitizeDiagText(*acc.LastError, 300, accountSecrets(acc)...)
 		}
 		d := accountDiagnostic{
 			AccountID:    acc.ID,
