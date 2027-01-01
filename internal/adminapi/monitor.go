@@ -55,6 +55,8 @@ func (h *Handler) handleMonitor(w http.ResponseWriter, r *http.Request) {
 		},
 		"accounts": map[string]any{
 			"total":     stats["total"],
+			"archived":  stats["archived"],
+			"available": stats["available"],
 			"active":    stats["active"],
 			"cooling":   stats["cooling"],
 			"exhausted": stats["exhausted"],

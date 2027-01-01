@@ -72,7 +72,7 @@ export function AccountsPage() {
   })
 
   const allAccounts = data?.accounts ?? []
-  /* 已归档账号独立展示：不计入统计、不参与筛选，只在归档区列出 */
+  /* 已归档账号独立展示：计入总数与累计调度，仅不参与筛选与总额度 */
   const archivedAccounts = allAccounts.filter((a) => a.archived_at != null)
   const liveAccounts = allAccounts.filter((a) => a.archived_at == null)
   const proxies = data?.proxies ?? []
@@ -645,10 +645,9 @@ export function AccountsPage() {
       <input ref={fileRef} type="file" accept=".json" hidden onChange={(e) => void onImportFile(e)} />
 
       {/* 帳號概覽 */}
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <StatCell label="帳號總數" value={fmt(stats?.total)} icon={<Users className="size-4" />} />
-        <StatCell label="正常" value={fmt(stats?.active)} color="#16a34a" icon={<span className="size-2 rounded-full bg-emerald-500" />} />
-        <StatCell label="額度用完" value={fmt(stats?.exhausted)} color="#8d6bbd" icon={<span className="size-2 rounded-full bg-purple-500" />} />
+        <StatCell label="可用" value={fmt(stats?.available)} color="#16a34a" icon={<span className="size-2 rounded-full bg-emerald-500" />} />
         <Card>
           <CardContent className="flex flex-col gap-1">
             <div className="flex items-center justify-between text-xs text-muted-foreground">

@@ -904,3 +904,51 @@ func TestSettingsUpdateIsAtomic(t *testing.T) {
 		t.Fatalf("拒绝的请求不应写入 cap_site_key，得到 %q", v)
 	}
 }
+
+func TestAccountSnapshotArchivedStats(t *testing.T) {
+	mux, st, _ := setup(t)
+	code, body := do(t, mux, st, http.MethodPost, "/admin/api/accounts", map[string]any{
+		"tokens": "header.payload.live\nheader.payload.arch",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("新增账号应 200: %d %v", code, body)
+	}
+	ids := body["ids"].([]any)
+	arch := st.FindAny(str(t, ids[1]))
+	if ok, err := st.SetArchived(arch.Provider, arch.ID, true); err != nil || !ok {
+		t.Fatalf("歸檔失敗: ok=%v err=%v", ok, err)
+	}
+	if err := st.Update(arch.Provider, arch.ID, func(a *model.Account) {
+		a.UseCount, a.FailCount = 5, 1
+		a.TotalInputTokens, a.TotalOutputTokens, a.TotalCacheReadTokens = 100, 40, 20
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Update(model.ProviderZai, str(t, ids[0]), func(a *model.Account) {
+		a.UseCount, a.TotalOutputTokens = 2, 10
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	code, body = do(t, mux, st, http.MethodGet, "/admin/api/accounts", nil)
+	if code != http.StatusOK {
+		t.Fatalf("列表应 200: %d", code)
+	}
+	stats := body["stats"].(map[string]any)
+	if num(t, stats["total"]) != 2 || num(t, stats["archived"]) != 1 || num(t, stats["available"]) != 1 {
+		t.Fatalf("總數/歸檔/可用不符: %v", stats)
+	}
+	if num(t, stats["calls"]) != 7 || num(t, stats["fail"]) != 1 ||
+		num(t, stats["tokens_in"]) != 100 || num(t, stats["tokens_out"]) != 50 || num(t, stats["tokens_cache"]) != 20 {
+		t.Fatalf("累計調度應包含已歸檔帳號: %v", stats)
+	}
+
+	code, body = do(t, mux, st, http.MethodGet, "/admin/api/monitor", nil)
+	if code != http.StatusOK {
+		t.Fatalf("監控應 200: %d", code)
+	}
+	acct := body["accounts"].(map[string]any)
+	if num(t, acct["total"]) != 2 || num(t, acct["archived"]) != 1 || num(t, acct["available"]) != 1 {
+		t.Fatalf("監控帳號統計不符: %v", acct)
+	}
+}

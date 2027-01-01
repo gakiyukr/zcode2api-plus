@@ -190,8 +190,15 @@ func (h *Handler) accountSnapshot() ([]map[string]any, map[string]any) {
 	for _, a := range h.Store.ListAccounts("") {
 		view := a.PublicView(now)
 		views = append(views, view)
+		// 累計調度（呼叫、失敗、Tokens）包含已歸檔帳號的歷史用量；
+		// 總額度仍由前端僅依未歸檔帳號計算，不受影響。
+		calls += a.UseCount
+		fail += a.FailCount
+		tokensIn += a.TotalInputTokens
+		tokensOut += a.TotalOutputTokens
+		tokensCache += a.TotalCacheCreationTokens + a.TotalCacheReadTokens
 		if a.ArchivedAt != nil {
-			archivedCount++ // 已归档账号不计入统计（前端在归档区单独展示）
+			archivedCount++
 			continue
 		}
 		switch view["status"] {
@@ -206,14 +213,11 @@ func (h *Handler) accountSnapshot() ([]map[string]any, map[string]any) {
 		case model.StatusDisabled:
 			disabled++
 		}
-		calls += a.UseCount
-		fail += a.FailCount
-		tokensIn += a.TotalInputTokens
-		tokensOut += a.TotalOutputTokens
-		tokensCache += a.TotalCacheCreationTokens + a.TotalCacheReadTokens
 	}
 	return views, map[string]any{
-		"total":        len(views) - archivedCount,
+		"total":        len(views),
+		"archived":     archivedCount,
+		"available":    len(views) - archivedCount,
 		"active":       active,
 		"exhausted":    exhausted,
 		"cooling":      cooling,

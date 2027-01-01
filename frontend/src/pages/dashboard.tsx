@@ -87,7 +87,7 @@ export function DashboardPage() {
 
       {/* 網關指標卡 */}
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-3 xl:grid-cols-6">
-        <MetricCard icon={<Users />} tone="text-blue-600" label="帳號總數" value={fmt(stats?.total)} detail={`${fmt(stats?.active)} 個正常`} />
+        <MetricCard icon={<Users />} tone="text-blue-600" label="帳號總數" value={fmt(stats?.total)} detail={`${fmt(stats?.available)} 個可用`} />
         <MetricCard icon={<Boxes />} tone="text-emerald-600" label="可用帳號池" value={fmt(pool)} detail={`${providers.length} 個提供商`} />
         <MetricCard icon={<Zap />} tone="text-violet-600" label="累計呼叫" value={fmt(calls)} detail={`${fmt(failed)} 次失敗`} />
         <MetricCard icon={<CircleCheck />} tone="text-amber-600" label="請求成功率" value={successRate} detail="按累計呼叫計算" />

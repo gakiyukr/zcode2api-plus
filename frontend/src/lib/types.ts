@@ -55,6 +55,8 @@ export interface Account {
 
 export interface Stats {
   total: number
+  archived: number
+  available: number
   active: number
   exhausted: number
   cooling: number
